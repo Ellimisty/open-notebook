@@ -1,4 +1,5 @@
 use crate::ai;
+use crate::citations::{CitationTarget, citation_key, extract_citations, resolve_citation};
 use crate::import::{chunk_text, extract_file, fetch_url, truncate_chars};
 use crate::model::{
     ChatMessage, ChatSession, Credential, EpisodeProfile, EpisodeStatus, Id, ModelConfig,
@@ -109,6 +110,7 @@ pub struct OpenNotebookApp {
     search_query: String,
     search_results: Vec<SearchResult>,
     search_answer: String,
+    search_current_notebook_only: bool,
     confirm_workspace_import: bool,
     chat_input: String,
     streaming_chats: BTreeMap<Id, String>,
@@ -162,6 +164,7 @@ impl OpenNotebookApp {
             search_query: String::new(),
             search_results: Vec::new(),
             search_answer: String::new(),
+            search_current_notebook_only: false,
             confirm_workspace_import: false,
             chat_input: String::new(),
             streaming_chats: BTreeMap::new(),
@@ -360,6 +363,13 @@ impl OpenNotebookApp {
                 BackgroundEvent::VectorSearch { result } => match result {
                     Ok(embedding) => {
                         self.search_results = vector_search(&self.store.data, &embedding, 30);
+                        if self.search_current_notebook_only
+                            && let Some(notebook_id) = self.selected_notebook.as_ref()
+                        {
+                            self.search_results.retain(|result| {
+                                result_in_notebook(&self.store.data, result, notebook_id)
+                            });
+                        }
                         self.status = format!(
                             "Vector search returned {} results",
                             self.search_results.len()
@@ -613,7 +623,10 @@ impl OpenNotebookApp {
                         && let Some(path) = rfd::FileDialog::new()
                             .add_filter(
                                 "Documents",
-                                &["txt", "md", "markdown", "pdf", "html", "htm", "csv", "json"],
+                                &[
+                                    "txt", "md", "markdown", "pdf", "docx", "epub", "html", "htm",
+                                    "csv", "json",
+                                ],
                             )
                             .add_filter(
                                 "Audio",
@@ -796,14 +809,94 @@ impl OpenNotebookApp {
         for note in notes {
             egui::CollapsingHeader::new(&note.title)
                 .id_salt(format!("note-{}", note.id))
+                .default_open(self.selected_note.as_ref() == Some(&note.id))
                 .show(ui, |ui| {
                     ui.label(&note.content);
+                    self.render_citation_buttons(ui, &note.content);
                     if ui.button("Edit").clicked() {
                         self.selected_note = Some(note.id.clone());
                         self.note_title = note.title.clone();
                         self.note_content = note.content.clone();
                     }
                 });
+        }
+    }
+
+    fn render_citation_buttons(&mut self, ui: &mut egui::Ui, text: &str) {
+        let actions = extract_citations(text)
+            .into_iter()
+            .filter_map(|citation| {
+                let target = resolve_citation(&self.store.data, &citation)?;
+                let label = match &target {
+                    CitationTarget::Source(id) => self
+                        .store
+                        .data
+                        .sources
+                        .get(id)
+                        .map(|source| format!("source: {}", source.title)),
+                    CitationTarget::Note(id) => self
+                        .store
+                        .data
+                        .notes
+                        .get(id)
+                        .map(|note| format!("note: {}", note.title)),
+                    CitationTarget::Insight(id) => self
+                        .store
+                        .data
+                        .source_insights
+                        .get(id)
+                        .map(|insight| format!("insight: {}", insight.insight_type)),
+                }?;
+                Some((target, truncate_chars(&label, 42)))
+            })
+            .collect::<Vec<_>>();
+        if actions.is_empty() {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Citations");
+            for (target, label) in actions {
+                if ui.small_button(label).clicked() {
+                    self.open_citation_target(&target);
+                }
+            }
+        });
+    }
+
+    fn open_citation_target(&mut self, target: &CitationTarget) {
+        match target {
+            CitationTarget::Source(source_id) => {
+                if let Some(source) = self.store.data.sources.get(source_id)
+                    && let Some(notebook_id) = source.notebook_ids.first()
+                {
+                    self.selected_notebook = Some(notebook_id.clone());
+                }
+                self.selected_source = Some(source_id.clone());
+                self.tab = Tab::Notebook;
+            }
+            CitationTarget::Note(note_id) => {
+                if let Some(note) = self.store.data.notes.get(note_id).cloned() {
+                    if let Some(notebook_id) = note.notebook_id {
+                        self.selected_notebook = Some(notebook_id);
+                    }
+                    self.selected_note = Some(note.id.clone());
+                    self.note_title = note.title;
+                    self.note_content = note.content;
+                    self.tab = Tab::Notebook;
+                }
+            }
+            CitationTarget::Insight(insight_id) => {
+                if let Some(insight) = self.store.data.source_insights.get(insight_id) {
+                    let source_id = insight.source_id.clone();
+                    if let Some(source) = self.store.data.sources.get(&source_id)
+                        && let Some(notebook_id) = source.notebook_ids.first()
+                    {
+                        self.selected_notebook = Some(notebook_id.clone());
+                    }
+                    self.selected_source = Some(source_id);
+                    self.tab = Tab::Notebook;
+                }
+            }
         }
     }
 
@@ -817,6 +910,12 @@ impl OpenNotebookApp {
             );
             if ui.button("Lexical search").clicked() {
                 self.search_results = lexical_search(&self.store.data, &self.search_query, 30);
+                if self.search_current_notebook_only
+                    && let Some(notebook_id) = self.selected_notebook.as_ref()
+                {
+                    self.search_results
+                        .retain(|result| result_in_notebook(&self.store.data, result, notebook_id));
+                }
                 self.status = format!(
                     "Lexical search returned {} results",
                     self.search_results.len()
@@ -828,6 +927,10 @@ impl OpenNotebookApp {
             if ui.button("Ask with model").clicked() {
                 self.start_ask(ui.ctx());
             }
+            ui.checkbox(
+                &mut self.search_current_notebook_only,
+                "only selected notebook",
+            );
         });
         ui.label("Lexical search is always local. Vector search uses the configured embedding model and only searches indexed content. Ask grounds the configured chat model in the current results.");
         ui.separator();
@@ -835,6 +938,7 @@ impl OpenNotebookApp {
             ui.group(|ui| {
                 ui.label(RichText::new("Answer").strong());
                 ui.label(&self.search_answer);
+                self.render_citation_buttons(ui, &self.search_answer.clone());
                 if ui.button("Save answer as note").clicked() {
                     if let Some(notebook_id) = self.selected_notebook.clone() {
                         let title = format!("Answer: {}", self.search_query.trim());
@@ -980,16 +1084,20 @@ impl OpenNotebookApp {
                     ui.vertical(|ui| {
                         ui.colored_label(color, RichText::new(label).strong());
                         ui.label(&message.content);
+                        if message.role == "assistant" {
+                            self.render_citation_buttons(ui, &message.content);
+                        }
                         ui.add_space(8.0);
                     });
                 }
-                if let Some(partial) = self.streaming_chats.get(&session_id) {
+                if let Some(partial) = self.streaming_chats.get(&session_id).cloned() {
                     ui.vertical(|ui| {
                         ui.colored_label(
                             Color32::from_rgb(90, 170, 110),
                             RichText::new("Assistant · streaming").strong(),
                         );
-                        ui.label(partial);
+                        ui.label(&partial);
+                        self.render_citation_buttons(ui, &partial);
                         ui.add_space(8.0);
                     });
                 }
@@ -1762,8 +1870,8 @@ impl OpenNotebookApp {
         ui.label("Export/import copies content and settings, but not API keys: those remain in each machine's operating-system keyring.");
         ui.separator();
         ui.heading("Migration status");
-        ui.label("Implemented now: notebooks, sources, notes, insights, transformations, streaming chat, model/credential configuration, lexical and vector search, PDF/text/URL/audio ingestion, speaker/episode profiles, podcast scripts/audio, and legacy SurrealDB dump import.");
-        ui.label("Not yet implemented: exact provider parity for Azure/Vertex and specialized provider features, upstream background job queue semantics, chat checkpoint migration, citations, i18n, and the original Next.js UI information architecture.");
+        ui.label("Implemented now: notebooks, sources, notes, insights, transformations, streaming chat with citations, model/credential configuration, notebook-scoped lexical and vector search, PDF/DOCX/EPUB/text/URL/audio ingestion, Azure OpenAI deployments, speaker/episode profiles, podcast scripts/audio, and legacy SurrealDB dump import.");
+        ui.label("Not yet implemented: Vertex authentication and specialized provider features, upstream background job queue semantics, chat checkpoint migration, i18n, and the original Next.js UI information architecture.");
     }
 
     fn model_default_picker(&mut self, ui: &mut egui::Ui, label: &str, model_type: ModelType) {
@@ -1884,7 +1992,14 @@ impl OpenNotebookApp {
                 .data
                 .sources
                 .get(source_id)
-                .map(|source| format!("# Source: {}\n\n{}", source.title, source.full_text))
+                .map(|source| {
+                    format!(
+                        "# Source: {}\nCitation: [source:{}]\n\n{}",
+                        source.title,
+                        citation_key(&source.id),
+                        source.full_text
+                    )
+                })
                 .unwrap_or_default()
         } else if let Some(notebook_id) = session.notebook_id.as_ref() {
             build_notebook_context(
@@ -1898,7 +2013,7 @@ impl OpenNotebookApp {
         let mut messages = vec![(
             "system".to_string(),
             format!(
-                "You are Open Notebook, a precise research assistant. Answer using the supplied context when relevant. Cite which source or note informed important claims. If the context is insufficient, say what is missing.\n\nContext:\n{}",
+                "You are Open Notebook, a precise research assistant. Answer using the supplied context when relevant. Cite important claims with the exact citation markers supplied in the context, such as [source:abc], [note:abc], or [insight:abc]. If the context is insufficient, say what is missing.\n\nContext:\n{}",
                 truncate_chars(&context, self.store.data.settings.context_token_budget)
             ),
         )];
@@ -2093,7 +2208,7 @@ impl OpenNotebookApp {
         let messages = vec![
             (
                 "system".to_string(),
-                "You are Open Notebook's research answer engine. Answer only from the supplied search context when possible. Cite source and note titles inline. Distinguish evidence from inference and state when the context is insufficient.".to_string(),
+                "You are Open Notebook's research answer engine. Answer only from the supplied search context when possible. Cite important claims with the exact citation markers supplied in the context. Distinguish evidence from inference and state when the context is insufficient.".to_string(),
             ),
             (
                 "user".to_string(),
@@ -2276,6 +2391,24 @@ fn sanitize_file_stem(title: &str) -> String {
     }
 }
 
+fn result_in_notebook(workspace: &Workspace, result: &SearchResult, notebook_id: &Id) -> bool {
+    match result.kind {
+        crate::search::SearchResultKind::Source => workspace
+            .sources
+            .get(&result.item_id)
+            .is_some_and(|source| source.notebook_ids.iter().any(|id| id == notebook_id)),
+        crate::search::SearchResultKind::Note => workspace
+            .notes
+            .get(&result.item_id)
+            .is_some_and(|note| note.notebook_id.as_ref() == Some(notebook_id)),
+        crate::search::SearchResultKind::Insight => workspace
+            .source_insights
+            .get(&result.item_id)
+            .and_then(|insight| workspace.sources.get(&insight.source_id))
+            .is_some_and(|source| source.notebook_ids.iter().any(|id| id == notebook_id)),
+    }
+}
+
 fn build_search_context(
     workspace: &Workspace,
     results: &[SearchResult],
@@ -2288,9 +2421,12 @@ fn build_search_context(
                 if let Some(source) = workspace.sources.get(&result.item_id) {
                     sections.push(format!(
                         "## Source: {}
+Citation: [source:{}]
 
 {}",
-                        source.title, source.full_text
+                        source.title,
+                        citation_key(&source.id),
+                        source.full_text
                     ));
                 }
             }
@@ -2298,9 +2434,12 @@ fn build_search_context(
                 if let Some(note) = workspace.notes.get(&result.item_id) {
                     sections.push(format!(
                         "## Note: {}
+Citation: [note:{}]
 
 {}",
-                        note.title, note.content
+                        note.title,
+                        citation_key(&note.id),
+                        note.content
                     ));
                 }
             }
@@ -2308,9 +2447,12 @@ fn build_search_context(
                 if let Some(insight) = workspace.source_insights.get(&result.item_id) {
                     sections.push(format!(
                         "## Insight: {}
+Citation: [insight:{}]
 
 {}",
-                        result.title, insight.content
+                        result.title,
+                        citation_key(&insight.id),
+                        insight.content
                     ));
                 }
             }
@@ -2333,12 +2475,24 @@ fn build_notebook_context(workspace: &Workspace, notebook_id: &Id, budget_chars:
         .values()
         .filter(|source| source.notebook_ids.iter().any(|id| id == notebook_id))
     {
-        let mut section = format!("## Source: {}\n\n{}", source.title, source.full_text);
+        let mut section = format!(
+            "## Source: {}\nCitation: [source:{}]\n\n{}",
+            source.title,
+            citation_key(&source.id),
+            source.full_text
+        );
         let insights = workspace
             .source_insights
             .values()
             .filter(|insight| insight.source_id == source.id)
-            .map(|insight| format!("- {}: {}", insight.insight_type, insight.content))
+            .map(|insight| {
+                format!(
+                    "- {} [insight:{}]: {}",
+                    insight.insight_type,
+                    citation_key(&insight.id),
+                    insight.content
+                )
+            })
             .collect::<Vec<_>>();
         if !insights.is_empty() {
             section.push_str("\n\nInsights:\n");
@@ -2351,7 +2505,12 @@ fn build_notebook_context(workspace: &Workspace, notebook_id: &Id, budget_chars:
         .values()
         .filter(|note| note.notebook_id.as_ref() == Some(notebook_id))
     {
-        sections.push(format!("## Note: {}\n\n{}", note.title, note.content));
+        sections.push(format!(
+            "## Note: {}\nCitation: [note:{}]\n\n{}",
+            note.title,
+            citation_key(&note.id),
+            note.content
+        ));
     }
     truncate_chars(&sections.join("\n\n"), budget_chars)
 }

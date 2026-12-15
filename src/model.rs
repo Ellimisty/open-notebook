@@ -356,6 +356,7 @@ impl ProviderKind {
                 | Self::SiliconFlow
                 | Self::Zai
                 | Self::Ppq
+                | Self::Azure
         )
     }
 
@@ -419,7 +420,7 @@ impl ProviderKind {
     pub fn implementation_note(&self) -> Option<&'static str> {
         match self {
             Self::Azure => Some(
-                "Azure OpenAI requires deployment-specific endpoint and api-version handling; use OpenAI-compatible until the dedicated Azure adapter lands.",
+                "Azure OpenAI uses deployment endpoints. Set the credential base URL to https://<resource>.openai.azure.com (optionally including /openai/deployments/<deployment> and ?api-version=...) and use the deployment name as the model identifier.",
             ),
             Self::Vertex => Some(
                 "Vertex AI requires Google service-account OAuth; use Gemini's OpenAI-compatible endpoint until the dedicated Vertex adapter lands.",

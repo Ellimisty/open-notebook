@@ -2,6 +2,7 @@ use anyhow::{Context, Result, anyhow};
 use reqwest::blocking::Client;
 use scraper::{Html, Selector};
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
@@ -33,9 +34,11 @@ pub fn extract_file(path: &Path) -> Result<(String, String)> {
                 path.display()
             )
         })?,
+        "docx" => extract_docx(path)?,
+        "epub" => extract_epub(path)?,
         other => {
             return Err(anyhow!(
-                "unsupported file type '.{other}'. Text, Markdown, HTML, CSV, JSON and PDF are currently supported"
+                "unsupported file type '.{other}'. Text, Markdown, HTML, CSV, JSON, PDF, DOCX and EPUB are currently supported"
             ));
         }
     };
@@ -45,6 +48,182 @@ pub fn extract_file(path: &Path) -> Result<(String, String)> {
     } else {
         Ok((fallback_title, cleaned))
     }
+}
+
+const MAX_ARCHIVE_MEMBER_BYTES: u64 = 12 * 1024 * 1024;
+const MAX_ARCHIVE_TEXT_BYTES: usize = 64 * 1024 * 1024;
+
+fn extract_docx(path: &Path) -> Result<String> {
+    let file =
+        fs::File::open(path).with_context(|| format!("failed to open DOCX {}", path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("failed to read DOCX archive {}", path.display()))?;
+    let mut output = String::new();
+    for member in [
+        "word/document.xml",
+        "word/footnotes.xml",
+        "word/endnotes.xml",
+        "word/comments.xml",
+    ] {
+        let Ok(entry) = archive.by_name(member) else {
+            continue;
+        };
+        let xml = read_archive_member(entry, member)?;
+        push_limited_archive_text(&mut output, &extract_ooxml_text(&xml));
+        output.push('\n');
+    }
+    if output.trim().is_empty() {
+        Err(anyhow!(
+            "no extractable document text found in DOCX {}",
+            path.display()
+        ))
+    } else {
+        Ok(output)
+    }
+}
+
+fn extract_epub(path: &Path) -> Result<String> {
+    let file =
+        fs::File::open(path).with_context(|| format!("failed to open EPUB {}", path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("failed to read EPUB archive {}", path.display()))?;
+    let mut output = String::new();
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .with_context(|| format!("failed to read EPUB member {index}"))?;
+        let name = entry.name().to_lowercase();
+        if !(name.ends_with(".xhtml") || name.ends_with(".html") || name.ends_with(".htm")) {
+            continue;
+        }
+        let html = read_archive_member(entry, &name)?;
+        let (_, text) = html_to_text(&html);
+        if !text.trim().is_empty() {
+            push_limited_archive_text(&mut output, &text);
+            output.push_str("\n\n");
+        }
+        if output.len() >= MAX_ARCHIVE_TEXT_BYTES {
+            break;
+        }
+    }
+    if output.trim().is_empty() {
+        Err(anyhow!(
+            "no extractable HTML content found in EPUB {}",
+            path.display()
+        ))
+    } else {
+        Ok(output)
+    }
+}
+
+fn push_limited_archive_text(output: &mut String, text: &str) {
+    let remaining = MAX_ARCHIVE_TEXT_BYTES.saturating_sub(output.len());
+    if remaining == 0 {
+        return;
+    }
+    let mut end = text.len().min(remaining);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    output.push_str(&text[..end]);
+}
+
+fn read_archive_member<R: Read>(entry: R, name: &str) -> Result<String> {
+    let mut bytes = Vec::new();
+    entry
+        .take(MAX_ARCHIVE_MEMBER_BYTES)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read archive member {name}"))?;
+    String::from_utf8(bytes).with_context(|| format!("archive member {name} is not valid UTF-8"))
+}
+
+fn extract_ooxml_text(xml: &str) -> String {
+    let mut output = String::new();
+    let mut position = 0;
+    while position < xml.len() {
+        let remaining = &xml[position..];
+        if remaining.starts_with("<w:t")
+            && remaining
+                .chars()
+                .nth(4)
+                .is_some_and(|character| character == '>' || character.is_whitespace())
+        {
+            let Some(open_end) = remaining.find('>') else {
+                break;
+            };
+            let text_start = position + open_end + 1;
+            let Some(close_start) = xml[text_start..].find("</w:t>") else {
+                break;
+            };
+            let text_end = text_start + close_start;
+            output.push_str(&unescape_xml(&xml[text_start..text_end]));
+            position = text_end + "</w:t>".len();
+        } else if remaining.starts_with("</w:p>") {
+            output.push('\n');
+            position += "</w:p>".len();
+        } else {
+            position += remaining
+                .chars()
+                .next()
+                .expect("remaining input is non-empty")
+                .len_utf8();
+        }
+    }
+    output
+}
+
+fn unescape_xml(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut position = 0;
+    while position < input.len() {
+        let remaining = &input[position..];
+        if let Some(entity) = remaining.strip_prefix("&lt;") {
+            output.push('<');
+            position += remaining.len() - entity.len();
+        } else if let Some(entity) = remaining.strip_prefix("&gt;") {
+            output.push('>');
+            position += remaining.len() - entity.len();
+        } else if let Some(entity) = remaining.strip_prefix("&quot;") {
+            output.push('"');
+            position += remaining.len() - entity.len();
+        } else if let Some(entity) = remaining.strip_prefix("&apos;") {
+            output.push('\'');
+            position += remaining.len() - entity.len();
+        } else if let Some(entity) = remaining.strip_prefix("&amp;") {
+            output.push('&');
+            position += remaining.len() - entity.len();
+        } else if remaining.starts_with("&#") {
+            let Some(end) = remaining.find(';') else {
+                output.push('&');
+                position += 1;
+                continue;
+            };
+            let entity = &remaining[2..end];
+            let value = if let Some(hex) = entity
+                .strip_prefix('x')
+                .or_else(|| entity.strip_prefix('X'))
+            {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                entity.parse::<u32>().ok()
+            };
+            if let Some(character) = value.and_then(char::from_u32) {
+                output.push(character);
+                position += end + 1;
+            } else {
+                output.push('&');
+                position += 1;
+            }
+        } else {
+            let character = remaining
+                .chars()
+                .next()
+                .expect("remaining input is non-empty");
+            output.push(character);
+            position += character.len_utf8();
+        }
+    }
+    output
 }
 
 pub fn fetch_url(url: &str) -> Result<(String, String)> {
@@ -179,6 +358,39 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ooxml_extraction_preserves_text_paragraphs_and_entities() {
+        let xml = r#"<w:document><w:body><w:p><w:r><w:t>Hello &amp; welcome</w:t></w:r></w:p><w:p><w:r><w:t xml:space="preserve">Second line &#8212; done</w:t></w:r></w:p></w:body></w:document>"#;
+        let text = extract_ooxml_text(xml);
+        assert!(text.contains("Hello & welcome"));
+        assert!(text.contains("Second line — done"));
+        assert!(text.contains('\n'));
+    }
+
+    #[test]
+    fn extracts_docx_archives() {
+        let path =
+            std::env::temp_dir().join(format!("open-notebook-test-{}.docx", uuid::Uuid::new_v4()));
+        let file = std::fs::File::create(&path).expect("create test docx");
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file(
+                "word/document.xml",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .expect("start document member");
+        use std::io::Write;
+        writer
+            .write_all(
+                br#"<w:document><w:body><w:p><w:r><w:t>Archived DOCX text</w:t></w:r></w:p></w:body></w:document>"#,
+            )
+            .expect("write document member");
+        writer.finish().expect("finish test docx");
+        let text = extract_docx(&path).expect("extract test docx");
+        let _ = std::fs::remove_file(path);
+        assert!(text.contains("Archived DOCX text"));
+    }
 
     #[test]
     fn chunks_overlap_without_empty_chunks() {

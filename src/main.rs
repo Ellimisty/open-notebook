@@ -1,5 +1,6 @@
 mod ai;
 mod app;
+mod citations;
 mod import;
 mod legacy;
 mod model;

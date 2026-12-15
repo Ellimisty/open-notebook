@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 const KEYRING_SERVICE: &str = "open-notebook-rust";
+const AZURE_OPENAI_API_VERSION: &str = "2024-10-21";
 
 pub fn store_api_key(credential_id: &str, api_key: &str) -> Result<()> {
     Entry::new(KEYRING_SERVICE, credential_id)
@@ -99,8 +100,11 @@ pub fn embedding(
     if !(model.provider.uses_openai_protocol() || model.provider == ProviderKind::Voyage) {
         return Err(unsupported("embeddings", model));
     }
-    let url = format!("{}/embeddings", base_url(model, credential));
-    let body = json!({ "model": model.model, "input": input });
+    let url = openai_operation_url(model, credential, "embeddings")?;
+    let mut body = json!({ "input": input });
+    if model.provider != ProviderKind::Azure {
+        body["model"] = Value::String(model.model.clone());
+    }
     let response = authorized(client.post(url), model, credential)?
         .json(&body)
         .send()
@@ -183,12 +187,14 @@ fn openai_compatible_chat(
     credential: Option<&Credential>,
     messages: &[(String, String)],
 ) -> Result<String> {
-    let url = format!("{}/chat/completions", base_url(model, credential));
-    let body = json!({
-        "model": model.model,
+    let url = openai_operation_url(model, credential, "chat/completions")?;
+    let mut body = json!({
         "messages": openai_messages(messages),
         "temperature": 0.2,
     });
+    if model.provider != ProviderKind::Azure {
+        body["model"] = Value::String(model.model.clone());
+    }
     let response = authorized(client.post(url), model, credential)?
         .json(&body)
         .send()
@@ -228,13 +234,15 @@ fn openai_compatible_chat_stream<F>(
 where
     F: FnMut(&str),
 {
-    let url = format!("{}/chat/completions", base_url(model, credential));
-    let body = json!({
-        "model": model.model,
+    let url = openai_operation_url(model, credential, "chat/completions")?;
+    let mut body = json!({
         "messages": openai_messages(messages),
         "temperature": 0.2,
         "stream": true,
     });
+    if model.provider != ProviderKind::Azure {
+        body["model"] = Value::String(model.model.clone());
+    }
     let response = authorized(client.post(url), model, credential)?
         .json(&body)
         .send()
@@ -818,10 +826,95 @@ fn authorized(
     credential: Option<&Credential>,
 ) -> Result<reqwest::blocking::RequestBuilder> {
     if let Some(key) = credential_key(model, credential)? {
-        Ok(request.bearer_auth(key))
+        if model.provider == ProviderKind::Azure {
+            Ok(request.header("api-key", key))
+        } else {
+            Ok(request.bearer_auth(key))
+        }
+    } else if model.provider == ProviderKind::Azure {
+        Err(anyhow!(
+            "Azure OpenAI requires a credential with an API key in the Rust port"
+        ))
     } else {
         Ok(request)
     }
+}
+
+fn openai_operation_url(
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    operation: &str,
+) -> Result<String> {
+    if model.provider == ProviderKind::Azure {
+        azure_openai_url(model, credential, operation)
+    } else {
+        Ok(format!("{}/{operation}", base_url(model, credential)))
+    }
+}
+
+fn azure_openai_url(
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    operation: &str,
+) -> Result<String> {
+    let base = base_url(model, credential);
+    if base.is_empty() {
+        return Err(anyhow!(
+            "Azure OpenAI requires the credential base URL, for example https://<resource>.openai.azure.com"
+        ));
+    }
+    let deployment = model.model.trim();
+    if deployment.is_empty() {
+        return Err(anyhow!(
+            "Azure OpenAI requires the model identifier to be the deployment name"
+        ));
+    }
+    let mut url = reqwest::Url::parse(&base)
+        .with_context(|| format!("invalid Azure OpenAI base URL '{base}'"))?;
+    if !matches!(url.scheme(), "https" | "http") {
+        return Err(anyhow!("Azure OpenAI base URL must use http or https"));
+    }
+
+    let mut path = url.path().trim_end_matches('/').to_string();
+    for suffix in ["/chat/completions", "/embeddings"] {
+        if let Some(stripped) = path.strip_suffix(suffix) {
+            path = stripped.trim_end_matches('/').to_string();
+            break;
+        }
+    }
+    if !path.contains("/openai/deployments/") {
+        if path.ends_with("/openai/deployments") {
+            path = format!("{path}/{}", encode_path_segment(deployment));
+        } else {
+            let root = path
+                .strip_suffix("/openai")
+                .unwrap_or(&path)
+                .trim_end_matches('/');
+            path = format!(
+                "{root}/openai/deployments/{}",
+                encode_path_segment(deployment)
+            );
+        }
+    }
+    path = format!("{}/{operation}", path.trim_end_matches('/'));
+    url.set_path(&path);
+    if !url.query_pairs().any(|(key, _)| key == "api-version") {
+        url.query_pairs_mut()
+            .append_pair("api-version", AZURE_OPENAI_API_VERSION);
+    }
+    Ok(url.to_string())
+}
+
+fn encode_path_segment(input: &str) -> String {
+    let mut output = String::new();
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            output.push(byte as char);
+        } else {
+            output.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    output
 }
 
 fn credential_key(model: &ModelConfig, credential: Option<&Credential>) -> Result<Option<String>> {
@@ -949,6 +1042,52 @@ mod tests {
     fn parses_cohere_stream_delta() {
         let data = r#"{"type":"content-delta","delta":{"message":{"content":{"text":"hello"}}}}"#;
         assert_eq!(parse_cohere_stream_data(data), Some("hello".to_string()));
+    }
+
+    #[test]
+    fn azure_urls_use_deployments_and_default_api_version() {
+        let model = ModelConfig::new(
+            "Azure chat".to_string(),
+            ProviderKind::Azure,
+            "gpt-4o-deployment".to_string(),
+            ModelType::Chat,
+            None,
+        );
+        let credential = Credential::new(
+            "Azure".to_string(),
+            ProviderKind::Azure,
+            "https://example.openai.azure.com".to_string(),
+            true,
+        );
+        let url = azure_openai_url(&model, Some(&credential), "chat/completions")
+            .expect("Azure URL should be constructed");
+        assert_eq!(
+            url,
+            "https://example.openai.azure.com/openai/deployments/gpt-4o-deployment/chat/completions?api-version=2024-10-21"
+        );
+    }
+
+    #[test]
+    fn azure_urls_preserve_configured_api_version_and_operation_normalization() {
+        let model = ModelConfig::new(
+            "Azure embeddings".to_string(),
+            ProviderKind::Azure,
+            "embedding-deployment".to_string(),
+            ModelType::Embedding,
+            None,
+        );
+        let credential = Credential::new(
+            "Azure".to_string(),
+            ProviderKind::Azure,
+            "https://example.openai.azure.com/openai/deployments/embedding-deployment/chat/completions?api-version=2025-01-01-preview".to_string(),
+            true,
+        );
+        let url = azure_openai_url(&model, Some(&credential), "embeddings")
+            .expect("Azure URL should be constructed");
+        assert_eq!(
+            url,
+            "https://example.openai.azure.com/openai/deployments/embedding-deployment/embeddings?api-version=2025-01-01-preview"
+        );
     }
 
     #[test]
