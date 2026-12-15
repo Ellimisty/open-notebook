@@ -462,6 +462,30 @@ impl OpenNotebookApp {
         Some((model, credential))
     }
 
+    fn model_override_pair(
+        &self,
+        model_id: Option<&Id>,
+        model_type: ModelType,
+    ) -> Option<(ModelConfig, Option<Credential>)> {
+        let model = self.store.data.models.get(model_id?)?;
+        let valid_language_model = matches!(
+            model.model_type,
+            ModelType::Chat | ModelType::Transformation
+        );
+        if model_type == ModelType::Chat && !valid_language_model {
+            return None;
+        }
+        if model_type != ModelType::Chat && model.model_type != model_type {
+            return None;
+        }
+        let credential = model
+            .credential_id
+            .as_ref()
+            .and_then(|credential_id| self.store.data.credentials.get(credential_id))
+            .cloned();
+        Some((model.clone(), credential))
+    }
+
     fn render_top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.heading("Open Notebook Rust");
@@ -748,6 +772,18 @@ impl OpenNotebookApp {
                                 .id_salt(format!("insight-{}", insight.id))
                                 .show(ui, |ui| {
                                     ui.label(&insight.content);
+                                    self.render_citation_buttons(ui, &insight.content);
+                                    if ui.button("Save insight as note").clicked() {
+                                        let note = Note::new(
+                                            insight.insight_type.clone(),
+                                            insight.content.clone(),
+                                            NoteType::Ai,
+                                            Some(notebook_id.clone()),
+                                        );
+                                        self.selected_note = Some(note.id.clone());
+                                        self.store.data.notes.insert(note.id.clone(), note);
+                                        self.save("Insight saved as note");
+                                    }
                                 });
                         }
                     }
@@ -1059,6 +1095,63 @@ impl OpenNotebookApp {
                         }
                     }
                 });
+
+            if let Some(chat_id) = self.selected_chat.clone() {
+                let current_model_id = self
+                    .store
+                    .data
+                    .chat_sessions
+                    .get(&chat_id)
+                    .and_then(|session| session.model_id.clone());
+                let current_model_label = current_model_id
+                    .as_ref()
+                    .and_then(|id| self.store.data.models.get(id))
+                    .map(|model| model.name.clone())
+                    .unwrap_or_else(|| "Default".to_string());
+                ui.label("Model");
+                let mut model_selection = None;
+                egui::ComboBox::from_id_salt("chat-model-picker")
+                    .selected_text(current_model_label)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(current_model_id.is_none(), "Default")
+                            .clicked()
+                        {
+                            model_selection = Some(None);
+                        }
+                        let models = self
+                            .store
+                            .data
+                            .models
+                            .values()
+                            .filter(|model| {
+                                matches!(
+                                    model.model_type,
+                                    ModelType::Chat | ModelType::Transformation
+                                )
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        for model in models {
+                            if ui
+                                .selectable_label(
+                                    current_model_id.as_ref() == Some(&model.id),
+                                    &model.name,
+                                )
+                                .clicked()
+                            {
+                                model_selection = Some(Some(model.id.clone()));
+                            }
+                        }
+                    });
+                if let Some(selection) = model_selection
+                    && let Some(session) = self.store.data.chat_sessions.get_mut(&chat_id)
+                {
+                    session.model_id = selection;
+                    session.updated_at = now();
+                    self.save("Chat model override updated");
+                }
+            }
         });
         ui.separator();
 
@@ -1867,11 +1960,36 @@ impl OpenNotebookApp {
             }
             ui.weak("Merges notebooks, sources, notes, embeddings, models, profiles, and episodes from a .surql export.");
         });
+        ui.horizontal(|ui| {
+            if ui.button("Import legacy chat checkpoints").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("LangGraph checkpoints", &["sqlite", "sqlite3", "db"])
+                    .pick_file()
+            {
+                match crate::legacy_chat::import_checkpoint_db(&mut self.store.data, &path) {
+                    Ok(summary) => {
+                        let mut message = summary.message();
+                        if !summary.warnings.is_empty() {
+                            message.push_str(&format!(
+                                " — {} warning(s), including: {}",
+                                summary.warnings.len(),
+                                summary.warnings[0]
+                            ));
+                        }
+                        self.save(message);
+                    }
+                    Err(error) => {
+                        self.status = format!("Checkpoint import failed: {error:#}");
+                    }
+                }
+            }
+            ui.weak("Imports messages from the upstream data/sqlite-db/checkpoints.sqlite file. Import the .surql dump first to preserve titles and notebook/source links.");
+        });
         ui.label("Export/import copies content and settings, but not API keys: those remain in each machine's operating-system keyring.");
         ui.separator();
         ui.heading("Migration status");
-        ui.label("Implemented now: notebooks, sources, notes, insights, transformations, streaming chat with citations, model/credential configuration, notebook-scoped lexical and vector search, PDF/DOCX/EPUB/text/URL/audio ingestion, Azure OpenAI deployments, speaker/episode profiles, podcast scripts/audio, and legacy SurrealDB dump import.");
-        ui.label("Not yet implemented: Vertex authentication and specialized provider features, upstream background job queue semantics, chat checkpoint migration, i18n, and the original Next.js UI information architecture.");
+        ui.label("Implemented now: notebooks, sources, notes, insights, transformations, streaming chat with citations, model/credential configuration, notebook-scoped lexical and vector search, PDF/DOCX/EPUB/text/URL/audio ingestion, Azure OpenAI deployments, speaker/episode profiles, podcast scripts/audio, per-chat model overrides, insight-to-note actions, legacy SurrealDB dump import, and SQLite chat checkpoint import.");
+        ui.label("Not yet implemented: Vertex authentication and specialized provider features, upstream background job queue semantics, i18n, and the original Next.js UI information architecture.");
     }
 
     fn model_default_picker(&mut self, ui: &mut egui::Ui, label: &str, model_type: ModelType) {
@@ -1983,7 +2101,10 @@ impl OpenNotebookApp {
         let Some(session) = self.store.data.chat_sessions.get(&session_id).cloned() else {
             return;
         };
-        let Some((model, credential)) = self.selected_model(ModelType::Chat) else {
+        let Some((model, credential)) = self
+            .model_override_pair(session.model_id.as_ref(), ModelType::Chat)
+            .or_else(|| self.selected_model(ModelType::Chat))
+        else {
             self.status = "Configure a default chat model first".to_string();
             return;
         };

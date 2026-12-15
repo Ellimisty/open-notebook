@@ -132,7 +132,7 @@ pub fn import_surreal_dump(workspace: &mut Workspace, input: &str) -> Result<Leg
         summary.warnings.push("Credential metadata was imported, but legacy encrypted API keys cannot be decrypted; re-enter keys in Models.".into());
     }
     if summary.chat_sessions > 0 {
-        summary.warnings.push("Chat metadata was imported without messages because upstream stores messages in SQLite checkpoints, not the SurrealDB dump.".into());
+        summary.warnings.push("Chat metadata was imported without messages because upstream stores messages in SQLite checkpoints; import data/sqlite-db/checkpoints.sqlite separately after this dump.".into());
     }
     Ok(summary)
 }
@@ -352,6 +352,9 @@ fn import_chats(
         item.id = id.clone();
         item.model_id = ref_field(row, "model_override");
         timestamps(row, &mut item.created_at, &mut item.updated_at);
+        if let Some(existing) = workspace.chat_sessions.get(&id) {
+            item.messages = existing.messages.clone();
+        }
         workspace.chat_sessions.insert(id, item);
         summary.chat_sessions += 1;
     }
@@ -1053,6 +1056,26 @@ mod tests {
         let source = workspace.sources.get("source:one").unwrap();
         assert_eq!(source.notebook_ids, vec!["notebook:abc"]);
         assert_eq!(source.full_text, "Full text");
+    }
+
+    #[test]
+    fn chat_import_preserves_previously_imported_checkpoint_messages() {
+        let input = r#"
+        INSERT INTO chat_session [ { id: chat_session:abc, title: 'Legacy chat' } ];
+        "#;
+        let mut workspace = Workspace::default();
+        let mut session = ChatSession::new("Orphan checkpoint".into(), None, None);
+        session.id = "chat_session:abc".into();
+        session
+            .messages
+            .push(crate::model::ChatMessage::new("user", "preserved"));
+        workspace.chat_sessions.insert(session.id.clone(), session);
+
+        import_surreal_dump(&mut workspace, input).expect("chat import succeeds");
+        let imported = workspace.chat_sessions.get("chat_session:abc").unwrap();
+        assert_eq!(imported.title, "Legacy chat");
+        assert_eq!(imported.messages.len(), 1);
+        assert_eq!(imported.messages[0].content, "preserved");
     }
 
     #[test]

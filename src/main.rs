@@ -3,6 +3,7 @@ mod app;
 mod citations;
 mod import;
 mod legacy;
+mod legacy_chat;
 mod model;
 mod search;
 mod store;
