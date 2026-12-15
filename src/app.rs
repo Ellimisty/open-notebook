@@ -80,6 +80,23 @@ enum AutoEmbedItem {
     Insight(Id),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RebuildMode {
+    Missing,
+    Existing,
+    All,
+}
+
+impl RebuildMode {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Existing => "existing",
+            Self::All => "all",
+        }
+    }
+}
+
 #[derive(Debug)]
 enum EmbeddingUpdate {
     Source {
@@ -140,7 +157,9 @@ pub struct OpenNotebookApp {
     episode_profile_name: String,
     episode_profile_description: String,
     episode_profile_prompt: String,
+    episode_profile_num_segments: usize,
     episode_title: String,
+    rebuild_mode: RebuildMode,
     pending_jobs: VecDeque<String>,
     event_tx: Sender<BackgroundEvent>,
     event_rx: Receiver<BackgroundEvent>,
@@ -194,7 +213,9 @@ impl OpenNotebookApp {
             episode_profile_name: String::new(),
             episode_profile_description: String::new(),
             episode_profile_prompt: String::new(),
+            episode_profile_num_segments: 5,
             episode_title: String::new(),
+            rebuild_mode: RebuildMode::Missing,
             pending_jobs: VecDeque::new(),
             event_tx,
             event_rx,
@@ -615,6 +636,14 @@ impl OpenNotebookApp {
         ui.horizontal(|ui| {
             if ui.button("Index notebook embeddings").clicked() {
                 self.start_vector_index(ui.ctx());
+            }
+            ui.label("mode");
+            for mode in [
+                RebuildMode::Missing,
+                RebuildMode::Existing,
+                RebuildMode::All,
+            ] {
+                ui.selectable_value(&mut self.rebuild_mode, mode, mode.label());
             }
             ui.label(format!("Data file: {}", self.store.path().display()));
         });
@@ -1764,6 +1793,7 @@ impl OpenNotebookApp {
                 .id_salt(format!("episode-profile-{}", profile.id))
                 .show(ui, |ui| {
                     ui.label(&profile.description);
+                    ui.label(format!("{} segments", profile.num_segments));
                     ui.label(&profile.prompt);
                 });
         }
@@ -1781,10 +1811,14 @@ impl OpenNotebookApp {
         });
         ui.add(
             egui::TextEdit::multiline(&mut self.episode_profile_prompt)
-                .hint_text("Podcast script prompt")
+                .hint_text("Podcast briefing")
                 .desired_rows(3)
                 .desired_width(f32::INFINITY),
         );
+        ui.horizontal(|ui| {
+            ui.label("Segments");
+            ui.add(egui::DragValue::new(&mut self.episode_profile_num_segments).range(1..=20));
+        });
         if ui.button("Add episode profile").clicked()
             && !self.episode_profile_name.trim().is_empty()
         {
@@ -1796,12 +1830,13 @@ impl OpenNotebookApp {
                 .take(2)
                 .cloned()
                 .collect::<Vec<_>>();
-            let profile = EpisodeProfile::new(
+            let mut profile = EpisodeProfile::new(
                 self.episode_profile_name.trim().to_string(),
                 self.episode_profile_description.trim().to_string(),
                 speaker_ids,
                 self.episode_profile_prompt.trim().to_string(),
             );
+            profile.num_segments = self.episode_profile_num_segments.clamp(1, 20);
             self.store
                 .data
                 .episode_profiles
@@ -2032,8 +2067,8 @@ impl OpenNotebookApp {
         ui.label("Export/import copies content and settings, but not API keys: those remain in each machine's operating-system keyring.");
         ui.separator();
         ui.heading("Migration status");
-        ui.label("Implemented now: notebooks, sources, notes, insights, transformations, streaming chat with citations, model/credential configuration, notebook-scoped lexical and vector search, PDF/DOCX/EPUB/text/URL/audio ingestion, Azure OpenAI deployments, Vertex AI service-account OAuth, speaker/episode profiles, multi-speaker podcast scripts/audio, per-chat model overrides, insight-to-note actions, automatic background embedding, legacy SurrealDB dump import, and SQLite chat checkpoint import.");
-        ui.label("Not yet implemented: specialized provider-specific features, exact upstream background job queue semantics, i18n, and the original Next.js UI information architecture.");
+        ui.label("Implemented now: notebooks, sources, notes, insights, transformations, streaming chat with citations, model/credential configuration, notebook-scoped lexical and vector search, PDF/DOCX/EPUB/text/URL/YouTube/audio ingestion, Azure OpenAI deployments, Vertex AI service-account OAuth, speaker/episode profiles, two-stage podcast generation with multi-speaker audio, per-chat model overrides, insight-to-note actions, automatic background embedding with rebuild modes, retry classification for provider errors, legacy SurrealDB dump import, and SQLite chat checkpoint import.");
+        ui.label("Not yet implemented: specialized provider-specific features, exact upstream background job queue semantics, content extraction engines (Docling), i18n, and the original Next.js UI information architecture.");
     }
 
     fn model_default_picker(&mut self, ui: &mut egui::Ui, label: &str, model_type: ModelType) {
@@ -2352,26 +2387,49 @@ impl OpenNotebookApp {
             self.status = "Configure a default embedding model first".to_string();
             return;
         };
+        let mode = self.rebuild_mode;
         let chunk_size = self.store.data.settings.chunk_size;
         let overlap = self.store.data.settings.chunk_overlap;
+        let source_keep = |source: &Source| match mode {
+            RebuildMode::All => true,
+            RebuildMode::Missing => source.chunks.is_empty(),
+            RebuildMode::Existing => !source.chunks.is_empty(),
+        };
+        let note_keep = |note: &Note| match mode {
+            RebuildMode::All => true,
+            RebuildMode::Missing => note.embedding.is_empty(),
+            RebuildMode::Existing => !note.embedding.is_empty(),
+        };
+        let insight_keep = |insight: &SourceInsight| match mode {
+            RebuildMode::All => true,
+            RebuildMode::Missing => insight.embedding.is_empty(),
+            RebuildMode::Existing => !insight.embedding.is_empty(),
+        };
+        let notebook_source_ids = self
+            .store
+            .data
+            .sources
+            .values()
+            .filter(|source| source.notebook_ids.iter().any(|id| id == &notebook_id))
+            .map(|source| source.id.clone())
+            .collect::<Vec<_>>();
         let sources = self
             .store
             .data
             .sources
             .values()
             .filter(|source| source.notebook_ids.iter().any(|id| id == &notebook_id))
+            .filter(|source| source_keep(source))
             .cloned()
             .collect::<Vec<_>>();
-        let source_ids = sources
-            .iter()
-            .map(|source| source.id.clone())
-            .collect::<Vec<_>>();
+        let source_ids = notebook_source_ids;
         let notes = self
             .store
             .data
             .notes
             .values()
             .filter(|note| note.notebook_id.as_ref() == Some(&notebook_id))
+            .filter(|note| note_keep(note))
             .cloned()
             .collect::<Vec<_>>();
         let insights = self
@@ -2384,9 +2442,11 @@ impl OpenNotebookApp {
                     .iter()
                     .any(|source_id| source_id == &insight.source_id)
             })
+            .filter(|insight| insight_keep(insight))
             .cloned()
             .collect::<Vec<_>>();
-        self.spawn_with_context(ctx, "embedding notebook", move |tx| {
+        let label = format!("embedding notebook ({})", mode.label());
+        self.spawn_with_context(ctx, label, move |tx| {
             let result = (|| {
                 let mut updates = Vec::new();
                 for source in sources {
@@ -2510,29 +2570,23 @@ impl OpenNotebookApp {
         } else {
             speakers
         };
-        let speaker_block = if speakers.is_empty() {
-            String::new()
+        let speakers = if speakers.is_empty() {
+            vec![
+                SpeakerProfile::new(
+                    "Host".to_string(),
+                    "default".to_string(),
+                    "Curious, concise, and good at synthesizing research.".to_string(),
+                ),
+                SpeakerProfile::new(
+                    "Expert".to_string(),
+                    "default".to_string(),
+                    "Precise, evidence-oriented, and careful about uncertainty.".to_string(),
+                ),
+            ]
         } else {
-            let descriptions = speakers
-                .iter()
-                .map(|speaker| {
-                    format!(
-                        "- {}: {}",
-                        speaker.name,
-                        if speaker.personality.trim().is_empty() {
-                            "a podcast speaker"
-                        } else {
-                            speaker.personality.trim()
-                        }
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!(
-                "The podcast features exactly these speakers:\n{descriptions}\n\nBegin every line of dialogue with the exact speaker name followed by a colon, for example \"{}: ...\". Never invent additional speakers.\n\n",
-                speakers[0].name
-            )
+            speakers
         };
+        let num_segments = profile.map(|profile| profile.num_segments).unwrap_or(5);
         let mut episode = PodcastEpisode::new(notebook_id.clone(), profile_id, title);
         episode.status = EpisodeStatus::Draft;
         let episode_id = episode.id.clone();
@@ -2546,14 +2600,19 @@ impl OpenNotebookApp {
             &notebook_id,
             self.store.data.settings.context_token_budget,
         );
-        let messages = vec![
-            ("system".to_string(), "You write accurate, engaging podcast scripts grounded only in the supplied research context.".to_string()),
-            ("user".to_string(), format!("{profile_prompt}\n\n{speaker_block}Research context:\n{}", truncate_chars(&context, self.store.data.settings.context_token_budget))),
-        ];
+        let context = truncate_chars(&context, self.store.data.settings.context_token_budget);
+        let briefing = profile_prompt;
         self.save("Podcast episode queued");
         self.spawn_with_context(ctx, "generating podcast script", move |tx| {
-            let result = ai::chat_completion(&model, credential.as_ref(), &messages)
-                .map_err(|error| format!("{error:#}"));
+            let result = crate::podcast::generate_episode_script(
+                &model,
+                credential.as_ref(),
+                &briefing,
+                &context,
+                &speakers,
+                num_segments,
+            )
+            .map_err(|error| format!("{error:#}"));
             let _ = tx.send(BackgroundEvent::PodcastScript { episode_id, result });
         });
     }

@@ -48,23 +48,103 @@ pub fn delete_api_key(credential_id: &str) -> Result<()> {
     }
 }
 
+/// Error classification mirroring upstream's `classify_error`: permanent
+/// failures (validation, auth, quota exhaustion) must not be retried, while
+/// transient failures (rate limits, server errors, network) are retried with
+/// exponential backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    Permanent,
+    Transient,
+}
+
+pub fn classify_error_message(message: &str) -> ErrorKind {
+    let lower = message.to_lowercase();
+    for marker in [
+        "insufficient_quota",
+        "credit balance is too low",
+        "quota exhausted",
+        "invalid api key",
+        "invalid_api_key",
+        "incorrect api key",
+        "http 400",
+        "http 401",
+        "http 403",
+        "http 404",
+        "http 422",
+        "not implemented for",
+        "requires a credential",
+        "does not match model provider",
+    ] {
+        if lower.contains(marker) {
+            return ErrorKind::Permanent;
+        }
+    }
+    for marker in [
+        "http 429",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "rate limit",
+        "rate_limit",
+        "timed out",
+        "timeout",
+        "connection",
+        "temporarily unavailable",
+        "overloaded",
+    ] {
+        if lower.contains(marker) {
+            return ErrorKind::Transient;
+        }
+    }
+    // Unknown provider errors are treated as transient once, matching
+    // upstream's retry-unless-blocklisted behavior in a conservative form.
+    ErrorKind::Transient
+}
+
+/// Retry a fallible operation with exponential backoff for transient errors.
+/// Permanent errors return immediately, as upstream's `stop_on` blocklist does.
+pub fn with_retry<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+    const MAX_ATTEMPTS: u32 = 4;
+    let mut attempt = 0;
+    loop {
+        match operation() {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                attempt += 1;
+                let message = format!("{error:#}");
+                if attempt >= MAX_ATTEMPTS
+                    || classify_error_message(&message) == ErrorKind::Permanent
+                {
+                    return Err(error);
+                }
+                let backoff = Duration::from_millis(500 * 2u64.pow(attempt - 1));
+                std::thread::sleep(backoff);
+            }
+        }
+    }
+}
+
 pub fn chat_completion(
     model: &ModelConfig,
     credential: Option<&Credential>,
     messages: &[(String, String)],
 ) -> Result<String> {
-    let client = http_client()?;
-    if model.provider == ProviderKind::Cohere {
-        cohere_chat(&client, model, credential, messages)
-    } else if model.provider.uses_openai_protocol() {
-        openai_compatible_chat(&client, model, credential, messages)
-    } else if model.provider.uses_anthropic_protocol() {
-        anthropic_chat(&client, model, credential, messages)
-    } else if model.provider == ProviderKind::Ollama {
-        ollama_chat(&client, model, credential, messages)
-    } else {
-        Err(unsupported("chat", model))
-    }
+    with_retry(|| {
+        let client = http_client()?;
+        if model.provider == ProviderKind::Cohere {
+            cohere_chat(&client, model, credential, messages)
+        } else if model.provider.uses_openai_protocol() {
+            openai_compatible_chat(&client, model, credential, messages)
+        } else if model.provider.uses_anthropic_protocol() {
+            anthropic_chat(&client, model, credential, messages)
+        } else if model.provider == ProviderKind::Ollama {
+            ollama_chat(&client, model, credential, messages)
+        } else {
+            Err(unsupported("chat", model))
+        }
+    })
 }
 
 pub fn chat_completion_stream<F>(
@@ -91,6 +171,14 @@ where
 }
 
 pub fn embedding(
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    input: &str,
+) -> Result<Vec<f32>> {
+    with_retry(|| embedding_once(model, credential, input))
+}
+
+fn embedding_once(
     model: &ModelConfig,
     credential: Option<&Credential>,
     input: &str,
@@ -135,15 +223,27 @@ pub fn text_to_speech(
     input: &str,
     voice: &str,
 ) -> Result<Vec<u8>> {
-    let client = http_client()?;
+    with_retry(|| {
+        let client = http_client()?;
+        text_to_speech_once(&client, model, credential, input, voice)
+    })
+}
+
+fn text_to_speech_once(
+    client: &Client,
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    input: &str,
+    voice: &str,
+) -> Result<Vec<u8>> {
     match model.provider {
         ProviderKind::OpenAi | ProviderKind::OpenAiCompatible | ProviderKind::Ppq => {
-            openai_text_to_speech(&client, model, credential, input, voice)
+            openai_text_to_speech(client, model, credential, input, voice)
         }
         ProviderKind::ElevenLabs => {
-            elevenlabs_text_to_speech(&client, model, credential, input, voice)
+            elevenlabs_text_to_speech(client, model, credential, input, voice)
         }
-        ProviderKind::Deepgram => deepgram_text_to_speech(&client, model, credential, input),
+        ProviderKind::Deepgram => deepgram_text_to_speech(client, model, credential, input),
         _ => Err(unsupported("text to speech", model)),
     }
 }
@@ -1283,6 +1383,64 @@ mod tests {
             true,
         );
         assert!(vertex_location(Some(&invalid)).is_err());
+    }
+
+    #[test]
+    fn error_classification_matches_upstream_retry_semantics() {
+        assert_eq!(
+            classify_error_message("chat provider returned HTTP 429: rate limit reached"),
+            ErrorKind::Transient
+        );
+        assert_eq!(
+            classify_error_message("embedding provider returned HTTP 503: overloaded"),
+            ErrorKind::Transient
+        );
+        assert_eq!(
+            classify_error_message("connection timed out"),
+            ErrorKind::Transient
+        );
+        assert_eq!(
+            classify_error_message("HTTP 401: insufficient_quota for current api key"),
+            ErrorKind::Permanent
+        );
+        assert_eq!(
+            classify_error_message("credit balance is too low"),
+            ErrorKind::Permanent
+        );
+        assert_eq!(
+            classify_error_message("chat provider returned HTTP 400: invalid request"),
+            ErrorKind::Permanent
+        );
+        assert_eq!(
+            classify_error_message("chat is not implemented for X models yet"),
+            ErrorKind::Permanent
+        );
+    }
+
+    #[test]
+    fn retry_stops_immediately_for_permanent_errors() {
+        let mut attempts = 0;
+        let result: Result<()> = with_retry(|| {
+            attempts += 1;
+            Err(anyhow!("HTTP 401: invalid api key"))
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn retry_recovers_from_transient_errors() {
+        let mut attempts = 0;
+        let result: Result<&str> = with_retry(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(anyhow!("HTTP 503: overloaded"))
+            } else {
+                Ok("recovered")
+            }
+        });
+        assert_eq!(result.expect("should recover"), "recovered");
+        assert_eq!(attempts, 3);
     }
 
     #[test]

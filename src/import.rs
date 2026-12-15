@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use reqwest::blocking::Client;
 use scraper::{Html, Selector};
+use serde_json::Value;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -234,6 +235,10 @@ pub fn fetch_url(url: &str) -> Result<(String, String)> {
         .user_agent("OpenNotebookRust/0.1")
         .build()
         .context("failed to construct HTTP client")?;
+    if is_youtube_url(url) {
+        return fetch_youtube_transcript(&client, url)
+            .with_context(|| format!("failed to extract a YouTube transcript from {url}"));
+    }
     let response = client
         .get(url)
         .send()
@@ -262,6 +267,253 @@ pub fn fetch_url(url: &str) -> Result<(String, String)> {
     } else {
         Ok((url.to_string(), normalize_whitespace(&body)))
     }
+}
+
+pub fn is_youtube_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    host == "youtube.com"
+        || host == "youtu.be"
+        || host == "m.youtube.com"
+        || host.ends_with(".youtube.com")
+}
+
+/// Extract the video id from watch, share, embed, and shorts URL shapes.
+pub fn youtube_video_id(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    if host == "youtu.be" {
+        let id = parsed.path().trim_start_matches('/');
+        return if id.len() >= 6 {
+            Some(id.chars().take(32).collect())
+        } else {
+            None
+        };
+    }
+    if parsed.path() == "/watch"
+        && let Some((_, id)) = parsed.query_pairs().find(|(key, _)| key == "v")
+    {
+        return Some(id.to_string());
+    }
+    for prefix in ["/embed/", "/shorts/", "/live/"] {
+        if let Some(rest) = parsed.path().strip_prefix(prefix) {
+            let id = rest.split('/').next().unwrap_or_default();
+            if !id.is_empty() {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn fetch_youtube_transcript(client: &Client, url: &str) -> Result<(String, String)> {
+    let video_id = youtube_video_id(url)
+        .ok_or_else(|| anyhow!("could not determine the YouTube video id from {url}"))?;
+    let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
+    let html = client
+        .get(&watch_url)
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .send()
+        .context("failed to fetch the YouTube watch page")?
+        .text()
+        .context("failed to read the YouTube watch page")?;
+    let player_response = extract_yt_player_response(&html)
+        .ok_or_else(|| anyhow!("the watch page did not expose player data; the video may be unavailable or region-locked"))?;
+    let title = player_response
+        .pointer("/videoDetails/title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or("YouTube video")
+        .to_string();
+    let tracks = player_response
+        .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            anyhow!("this video does not expose a transcript (captions may be disabled)")
+        })?;
+    if tracks.is_empty() {
+        return Err(anyhow!("this video does not expose a transcript"));
+    }
+    // Prefer a manually authored English track, then any manual track, then
+    // the first automatic (ASR) track, matching upstream's language-first
+    // behavior in a simplified form.
+    let ranked = |track: &Value| -> u8 {
+        let language = track
+            .get("languageCode")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let asr = track.get("kind").and_then(Value::as_str) == Some("asr");
+        match (asr, language.starts_with("en")) {
+            (false, true) => 0,
+            (false, false) => 1,
+            (true, true) => 2,
+            (true, false) => 3,
+        }
+    };
+    let mut tracks_sorted: Vec<&Value> = tracks.iter().collect();
+    tracks_sorted.sort_by_key(|track| ranked(track));
+    let mut last_error = None;
+    for track in tracks_sorted {
+        let Some(base_url) = track.get("baseUrl").and_then(Value::as_str) else {
+            continue;
+        };
+        match fetch_transcript_track(client, base_url) {
+            Ok(text) if !text.trim().is_empty() => {
+                return Ok((title, normalize_whitespace(&text)));
+            }
+            Ok(_) => last_error = Some(anyhow!("the transcript track was empty")),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow!("no usable transcript track was found")))
+}
+
+fn extract_yt_player_response(html: &str) -> Option<Value> {
+    for marker in ["ytInitialPlayerResponse =", "ytInitialPlayerResponse="] {
+        if let Some(start) = html.find(marker) {
+            let after = &html[start + marker.len()..];
+            let json_start = after.find('{')?;
+            let json_text = &after[json_start..];
+            if let Some(value) = parse_json_prefix(json_text) {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// Parse the JSON object at the start of `text`, tolerating trailing
+/// characters, by scanning for the balanced closing brace while respecting
+/// strings and escapes.
+fn parse_json_prefix(text: &str) -> Option<Value> {
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return serde_json::from_str(&text[..=index]).ok();
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn fetch_transcript_track(client: &Client, base_url: &str) -> Result<String> {
+    let url = format!("{base_url}&fmt=srv3");
+    let body = client
+        .get(&url)
+        .send()
+        .context("failed to download the transcript track")?
+        .text()
+        .context("failed to read the transcript track")?;
+    Ok(parse_transcript_xml(&body))
+}
+
+/// Parse YouTube's transcript XML (`<text start=.. dur=..>content</text>`),
+/// including the srv3 variant that nests `<s>` elements inside `<text>`.
+fn parse_transcript_xml(xml: &str) -> String {
+    let mut output = String::new();
+    let mut rest = xml;
+    while let Some(open) = rest.find("<text") {
+        rest = &rest[open..];
+        let Some(tag_end) = rest.find('>') else {
+            break;
+        };
+        rest = &rest[tag_end + 1..];
+        let Some(close) = rest.find("</text>") else {
+            break;
+        };
+        let inner = &rest[..close];
+        rest = &rest[close + "</text>".len()..];
+        // srv3 nests words in <s> elements; strip all inner tags.
+        let mut text = String::new();
+        let mut inner_rest = inner;
+        loop {
+            if let Some(tag_start) = inner_rest.find('<') {
+                text.push_str(&inner_rest[..tag_start]);
+                inner_rest = &inner_rest[tag_start..];
+                if let Some(tag_close) = inner_rest.find('>') {
+                    inner_rest = &inner_rest[tag_close + 1..];
+                } else {
+                    break;
+                }
+            } else {
+                text.push_str(inner_rest);
+                break;
+            }
+        }
+        let decoded = decode_xml_entities(&text);
+        let cleaned = decoded.trim();
+        if !cleaned.is_empty() {
+            output.push_str(cleaned);
+            output.push(' ');
+        }
+    }
+    output.trim().to_string()
+}
+
+fn decode_xml_entities(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        output.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let Some(semi) = rest.find(';') else {
+            output.push_str(rest);
+            return output;
+        };
+        let entity = &rest[1..semi];
+        match entity {
+            "amp" => output.push('&'),
+            "lt" => output.push('<'),
+            "gt" => output.push('>'),
+            "quot" => output.push('"'),
+            "apos" => output.push('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                if let Some(ch) = u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                {
+                    output.push(ch);
+                }
+            }
+            _ if entity.starts_with('#') => {
+                if let Some(ch) = entity[1..].parse::<u32>().ok().and_then(char::from_u32) {
+                    output.push(ch);
+                }
+            }
+            _ => {
+                output.push('&');
+                output.push_str(entity);
+                output.push(';');
+            }
+        }
+        rest = &rest[semi + 1..];
+    }
+    output.push_str(rest);
+    output
 }
 
 pub fn html_to_text(html: &str) -> (String, String) {
@@ -358,6 +610,76 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn youtube_urls_are_detected_and_ids_extracted() {
+        assert!(is_youtube_url(
+            "https://www.youtube.com/watch?v=abc123def45"
+        ));
+        assert!(is_youtube_url("https://youtu.be/abc123def45"));
+        assert!(is_youtube_url("https://m.youtube.com/watch?v=abc123def45"));
+        assert!(!is_youtube_url("https://example.com/watch?v=abc123def45"));
+        assert!(!is_youtube_url("not a url"));
+        assert_eq!(
+            youtube_video_id("https://www.youtube.com/watch?v=abc123def45&t=30s"),
+            Some("abc123def45".to_string())
+        );
+        assert_eq!(
+            youtube_video_id("https://youtu.be/abc123def45?si=xyz"),
+            Some("abc123def45".to_string())
+        );
+        assert_eq!(
+            youtube_video_id("https://www.youtube.com/shorts/abc123def45"),
+            Some("abc123def45".to_string())
+        );
+        assert_eq!(
+            youtube_video_id("https://www.youtube.com/embed/abc123def45"),
+            Some("abc123def45".to_string())
+        );
+        assert_eq!(youtube_video_id("https://www.youtube.com/"), None);
+    }
+
+    #[test]
+    fn transcript_xml_parses_plain_and_srv3_shapes() {
+        let plain = r#"<?xml version="1.0" encoding="utf-8"?><transcript><text start="0" dur="1.5">Hello &amp; welcome</text><text start="1.5" dur="2">second &#8212; line</text></transcript>"#;
+        assert_eq!(parse_transcript_xml(plain), "Hello & welcome second — line");
+        let srv3 = r#"<?xml version="1.0"?><timedtext><body><w>1</w><p t="0" d="1000"><text><s>Hello</s><s>there</s></text></p></body></timedtext>"#;
+        let parsed = parse_transcript_xml(srv3);
+        assert!(parsed.contains("Hello"), "got: {parsed}");
+        assert!(parsed.contains("there"), "got: {parsed}");
+        assert!(parse_transcript_xml("<transcript></transcript>").is_empty());
+    }
+
+    #[test]
+    fn player_response_json_is_extracted_with_trailing_content() {
+        let html = r#"<script>var ytInitialPlayerResponse = {"videoDetails":{"title":"Test"},"captions":{}};
+        ytcfg.set({"x":1});</script>"#;
+        let value = extract_yt_player_response(html).expect("player response should parse");
+        assert_eq!(
+            value.pointer("/videoDetails/title").and_then(Value::as_str),
+            Some("Test")
+        );
+    }
+
+    #[test]
+    fn json_prefix_parser_respects_strings_and_escapes() {
+        let parsed = parse_json_prefix(r#"{"a":"} not end {","b":2} trailing"#)
+            .expect("balanced object should parse");
+        assert_eq!(parsed.get("a").and_then(Value::as_str), Some("} not end {"));
+        assert!(parse_json_prefix("{\"unterminated\":").is_none());
+    }
+
+    #[test]
+    fn xml_entities_decode_named_numeric_and_hex_forms() {
+        assert_eq!(
+            decode_xml_entities("a &amp; b &#65; &#x42; &lt;tag&gt; &quot;q&quot; &apos;x&apos;"),
+            "a & b A B <tag> \"q\" 'x'"
+        );
+        assert_eq!(
+            decode_xml_entities("unknown &bogus; kept"),
+            "unknown &bogus; kept"
+        );
+    }
 
     #[test]
     fn ooxml_extraction_preserves_text_paragraphs_and_entities() {

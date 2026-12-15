@@ -597,8 +597,14 @@ pub struct EpisodeProfile {
     pub description: String,
     pub speaker_profile_ids: Vec<Id>,
     pub prompt: String,
+    #[serde(default = "default_num_segments")]
+    pub num_segments: usize,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+fn default_num_segments() -> usize {
+    5
 }
 
 impl EpisodeProfile {
@@ -615,6 +621,7 @@ impl EpisodeProfile {
             description,
             speaker_profile_ids,
             prompt,
+            num_segments: default_num_segments(),
             created_at: timestamp,
             updated_at: timestamp,
         }
