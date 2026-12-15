@@ -8,7 +8,7 @@ use crate::model::{
 use crate::search::{SearchResult, lexical_search, vector_search};
 use crate::store::Store;
 use egui::{Color32, Context, RichText};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
@@ -25,6 +25,10 @@ enum Tab {
 }
 
 enum BackgroundEvent {
+    ChatDelta {
+        session_id: Id,
+        delta: String,
+    },
     Chat {
         session_id: Id,
         result: Result<String, String>,
@@ -33,6 +37,11 @@ enum BackgroundEvent {
         notebook_id: Option<Id>,
         url: String,
         result: Result<(String, String), String>,
+    },
+    AudioTranscription {
+        notebook_id: Option<Id>,
+        path: String,
+        result: Result<String, String>,
     },
     Transformation {
         source_id: Id,
@@ -55,6 +64,11 @@ enum BackgroundEvent {
     PodcastScript {
         episode_id: Id,
         result: Result<String, String>,
+    },
+    PodcastAudio {
+        episode_id: Id,
+        path: String,
+        result: Result<(), String>,
     },
 }
 
@@ -97,6 +111,7 @@ pub struct OpenNotebookApp {
     search_answer: String,
     confirm_workspace_import: bool,
     chat_input: String,
+    streaming_chats: BTreeMap<Id, String>,
     transformation_name: String,
     transformation_title: String,
     transformation_description: String,
@@ -149,6 +164,7 @@ impl OpenNotebookApp {
             search_answer: String::new(),
             confirm_workspace_import: false,
             chat_input: String::new(),
+            streaming_chats: BTreeMap::new(),
             transformation_name: String::new(),
             transformation_title: String::new(),
             transformation_description: String::new(),
@@ -184,10 +200,20 @@ impl OpenNotebookApp {
 
     fn drain_events(&mut self) {
         while let Ok(event) = self.event_rx.try_recv() {
-            self.pending_jobs.pop_front();
+            let is_delta = matches!(event, BackgroundEvent::ChatDelta { .. });
+            if !is_delta {
+                self.pending_jobs.pop_front();
+            }
             match event {
+                BackgroundEvent::ChatDelta { session_id, delta } => {
+                    self.streaming_chats
+                        .entry(session_id)
+                        .or_default()
+                        .push_str(&delta);
+                }
                 BackgroundEvent::Chat { session_id, result } => match result {
                     Ok(content) => {
+                        self.streaming_chats.remove(&session_id);
                         if let Some(session) = self.store.data.chat_sessions.get_mut(&session_id) {
                             session
                                 .messages
@@ -196,7 +222,27 @@ impl OpenNotebookApp {
                         }
                         self.save("Chat response received");
                     }
-                    Err(error) => self.status = format!("Chat failed: {error}"),
+                    Err(error) => {
+                        if let Some(partial) = self.streaming_chats.remove(&session_id)
+                            && !partial.trim().is_empty()
+                        {
+                            if let Some(session) =
+                                self.store.data.chat_sessions.get_mut(&session_id)
+                            {
+                                session.messages.push(ChatMessage::new(
+                                    "assistant",
+                                    format!(
+                                        "{partial}
+
+[Generation interrupted: {error}]"
+                                    ),
+                                ));
+                                session.updated_at = now();
+                            }
+                            let _ = self.store.save();
+                        }
+                        self.status = format!("Chat failed: {error}");
+                    }
                 },
                 BackgroundEvent::UrlImport {
                     notebook_id,
@@ -218,6 +264,32 @@ impl OpenNotebookApp {
                         self.save("URL imported");
                     }
                     Err(error) => self.status = format!("URL import failed: {error}"),
+                },
+                BackgroundEvent::AudioTranscription {
+                    notebook_id,
+                    path,
+                    result,
+                } => match result {
+                    Ok(text) => {
+                        let title = PathBuf::from(&path)
+                            .file_stem()
+                            .and_then(|stem| stem.to_str())
+                            .unwrap_or("Audio transcription")
+                            .to_string();
+                        let source = Source::new(
+                            title,
+                            text,
+                            Some(crate::model::Asset {
+                                kind: crate::model::AssetKind::File,
+                                uri: path,
+                            }),
+                            notebook_id,
+                        );
+                        self.selected_source = Some(source.id.clone());
+                        self.store.data.sources.insert(source.id.clone(), source);
+                        self.save("Audio transcribed and imported");
+                    }
+                    Err(error) => self.status = format!("Audio transcription failed: {error}"),
                 },
                 BackgroundEvent::Transformation {
                     source_id,
@@ -319,6 +391,27 @@ impl OpenNotebookApp {
                         }
                     }
                 }
+                BackgroundEvent::PodcastAudio {
+                    episode_id,
+                    path,
+                    result,
+                } => {
+                    if let Some(episode) = self.store.data.podcast_episodes.get_mut(&episode_id) {
+                        match result {
+                            Ok(()) => {
+                                episode.audio_path = Some(path);
+                                episode.status = EpisodeStatus::AudioReady;
+                                episode.updated_at = now();
+                                self.save("Podcast audio generated");
+                            }
+                            Err(error) => {
+                                episode.status = EpisodeStatus::Failed(error.clone());
+                                episode.updated_at = now();
+                                self.status = format!("Podcast audio failed: {error}");
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -347,8 +440,8 @@ impl OpenNotebookApp {
                 .as_ref()
                 .or(settings.default_chat_model.as_ref()),
             ModelType::Embedding => settings.default_embedding_model.as_ref(),
-            ModelType::TextToSpeech => None,
-            ModelType::SpeechToText => None,
+            ModelType::TextToSpeech => settings.default_text_to_speech_model.as_ref(),
+            ModelType::SpeechToText => settings.default_speech_to_text_model.as_ref(),
         }?;
         let model = self.store.data.models.get(id)?.clone();
         let credential = model
@@ -522,6 +615,13 @@ impl OpenNotebookApp {
                                 "Documents",
                                 &["txt", "md", "markdown", "pdf", "html", "htm", "csv", "json"],
                             )
+                            .add_filter(
+                                "Audio",
+                                &[
+                                    "mp3", "wav", "m4a", "aac", "flac", "ogg", "oga", "opus",
+                                    "webm",
+                                ],
+                            )
                             .pick_file()
                     {
                         self.source_file_path = path.display().to_string();
@@ -534,23 +634,35 @@ impl OpenNotebookApp {
                     if ui.button("Import file").clicked()
                         && !self.source_file_path.trim().is_empty()
                     {
-                        match extract_file(&PathBuf::from(self.source_file_path.trim())) {
-                            Ok((title, text)) => {
-                                let source = Source::new(
-                                    title,
-                                    text,
-                                    Some(crate::model::Asset {
-                                        kind: crate::model::AssetKind::File,
-                                        uri: self.source_file_path.trim().to_string(),
-                                    }),
-                                    Some(notebook_id.clone()),
-                                );
-                                self.selected_source = Some(source.id.clone());
-                                self.store.data.sources.insert(source.id.clone(), source);
-                                self.source_file_path.clear();
-                                self.save("File imported");
+                        let path = PathBuf::from(self.source_file_path.trim());
+                        if is_audio_path(&path) {
+                            self.start_audio_transcription(
+                                ui.ctx(),
+                                Some(notebook_id.clone()),
+                                path,
+                            );
+                            self.source_file_path.clear();
+                        } else {
+                            match extract_file(&path) {
+                                Ok((title, text)) => {
+                                    let source = Source::new(
+                                        title,
+                                        text,
+                                        Some(crate::model::Asset {
+                                            kind: crate::model::AssetKind::File,
+                                            uri: self.source_file_path.trim().to_string(),
+                                        }),
+                                        Some(notebook_id.clone()),
+                                    );
+                                    self.selected_source = Some(source.id.clone());
+                                    self.store.data.sources.insert(source.id.clone(), source);
+                                    self.source_file_path.clear();
+                                    self.save("File imported");
+                                }
+                                Err(error) => {
+                                    self.status = format!("File import failed: {error:#}")
+                                }
                             }
-                            Err(error) => self.status = format!("File import failed: {error:#}"),
                         }
                     }
                 });
@@ -871,6 +983,16 @@ impl OpenNotebookApp {
                         ui.add_space(8.0);
                     });
                 }
+                if let Some(partial) = self.streaming_chats.get(&session_id) {
+                    ui.vertical(|ui| {
+                        ui.colored_label(
+                            Color32::from_rgb(90, 170, 110),
+                            RichText::new("Assistant · streaming").strong(),
+                        );
+                        ui.label(partial);
+                        ui.add_space(8.0);
+                    });
+                }
             });
         ui.separator();
         ui.add(
@@ -879,7 +1001,12 @@ impl OpenNotebookApp {
                 .desired_rows(3)
                 .desired_width(f32::INFINITY),
         );
-        if ui.button("Send").clicked() && !self.chat_input.trim().is_empty() {
+        let is_streaming = self.streaming_chats.contains_key(&session_id);
+        if ui
+            .add_enabled(!is_streaming, egui::Button::new("Send"))
+            .clicked()
+            && !self.chat_input.trim().is_empty()
+        {
             let content = self.chat_input.trim().to_string();
             self.chat_input.clear();
             if let Some(session) = self.store.data.chat_sessions.get_mut(&session_id) {
@@ -1049,7 +1176,11 @@ impl OpenNotebookApp {
             ui.label("Base URL");
             ui.add(
                 egui::TextEdit::singleline(&mut self.credential_base_url)
-                    .hint_text("optional; e.g. https://openrouter.ai/api/v1")
+                    .hint_text(if self.credential_provider.default_base_url().is_empty() {
+                        "required for this provider"
+                    } else {
+                        self.credential_provider.default_base_url()
+                    })
                     .desired_width(380.0),
             );
         });
@@ -1061,7 +1192,19 @@ impl OpenNotebookApp {
                     .desired_width(380.0),
             );
         });
+        if let Some(note) = self.credential_provider.implementation_note() {
+            ui.weak(note);
+        }
         if ui.button("Save credential").clicked() && !self.credential_name.trim().is_empty() {
+            if self.credential_provider.default_base_url().is_empty()
+                && self.credential_base_url.trim().is_empty()
+            {
+                self.status = format!(
+                    "{} requires a base URL in the Rust port",
+                    self.credential_provider.label()
+                );
+                return;
+            }
             let credential = Credential::new(
                 self.credential_name.trim().to_string(),
                 self.credential_provider,
@@ -1148,10 +1291,27 @@ impl OpenNotebookApp {
                     }
                 });
         });
+        if let Some(note) = self.model_provider.implementation_note() {
+            ui.weak(note);
+        }
         if ui.button("Save model").clicked()
             && !self.model_name.trim().is_empty()
             && !self.model_identifier.trim().is_empty()
         {
+            let supported = match self.model_type {
+                ModelType::Chat | ModelType::Transformation => self.model_provider.supports_chat(),
+                ModelType::Embedding => self.model_provider.supports_embeddings(),
+                ModelType::TextToSpeech => self.model_provider.supports_text_to_speech(),
+                ModelType::SpeechToText => self.model_provider.supports_speech_to_text(),
+            };
+            if !supported {
+                self.status = format!(
+                    "{} does not currently support {} models in the Rust port",
+                    self.model_provider.label(),
+                    self.model_type.label()
+                );
+                return;
+            }
             let model = ModelConfig::new(
                 self.model_name.trim().to_string(),
                 self.model_provider,
@@ -1179,6 +1339,26 @@ impl OpenNotebookApp {
                     if self.store.data.settings.default_embedding_model.is_none() =>
                 {
                     self.store.data.settings.default_embedding_model = Some(id.clone())
+                }
+                ModelType::TextToSpeech
+                    if self
+                        .store
+                        .data
+                        .settings
+                        .default_text_to_speech_model
+                        .is_none() =>
+                {
+                    self.store.data.settings.default_text_to_speech_model = Some(id.clone())
+                }
+                ModelType::SpeechToText
+                    if self
+                        .store
+                        .data
+                        .settings
+                        .default_speech_to_text_model
+                        .is_none() =>
+                {
+                    self.store.data.settings.default_speech_to_text_model = Some(id.clone())
                 }
                 _ => {}
             }
@@ -1221,6 +1401,20 @@ impl OpenNotebookApp {
                             self.store.data.settings.default_embedding_model =
                                 Some(model.id.clone());
                             self.save("Default embedding model updated");
+                        }
+                        ModelType::TextToSpeech
+                            if ui.button("Make text-to-speech default").clicked() =>
+                        {
+                            self.store.data.settings.default_text_to_speech_model =
+                                Some(model.id.clone());
+                            self.save("Default text-to-speech model updated");
+                        }
+                        ModelType::SpeechToText
+                            if ui.button("Make speech-to-text default").clicked() =>
+                        {
+                            self.store.data.settings.default_speech_to_text_model =
+                                Some(model.id.clone());
+                            self.save("Default speech-to-text model updated");
                         }
                         _ => {}
                     }
@@ -1433,6 +1627,14 @@ impl OpenNotebookApp {
             egui::CollapsingHeader::new(format!("{} · {:?}", episode.title, episode.status))
                 .id_salt(format!("episode-{}", episode.id))
                 .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Generate audio").clicked() {
+                            self.start_podcast_audio(ui.ctx(), episode.id.clone());
+                        }
+                        if let Some(path) = &episode.audio_path {
+                            ui.weak(format!("audio: {path}"));
+                        }
+                    });
                     egui::ScrollArea::vertical()
                         .id_salt(format!("episode-script-{}", episode.id))
                         .max_height(260.0)
@@ -1473,6 +1675,8 @@ impl OpenNotebookApp {
         self.model_default_picker(ui, "Chat", ModelType::Chat);
         self.model_default_picker(ui, "Transformation", ModelType::Transformation);
         self.model_default_picker(ui, "Embedding", ModelType::Embedding);
+        self.model_default_picker(ui, "Text to speech", ModelType::TextToSpeech);
+        self.model_default_picker(ui, "Speech to text", ModelType::SpeechToText);
         ui.separator();
         ui.heading("Workspace transfer");
         ui.horizontal(|ui| {
@@ -1525,11 +1729,41 @@ impl OpenNotebookApp {
                 "replace current workspace",
             );
         });
+        ui.horizontal(|ui| {
+            if ui.button("Import legacy SurrealDB dump").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("SurrealDB dump", &["surql", "sql", "txt"])
+                    .pick_file()
+            {
+                match std::fs::read_to_string(&path) {
+                    Ok(dump) => match crate::legacy::import_surreal_dump(&mut self.store.data, &dump) {
+                        Ok(summary) => {
+                            let mut message = summary.message();
+                            if !summary.warnings.is_empty() {
+                                message.push_str(&format!(
+                                    " — {} warning(s), including: {}",
+                                    summary.warnings.len(),
+                                    summary.warnings[0]
+                                ));
+                            }
+                            self.save(message);
+                        }
+                        Err(error) => {
+                            self.status = format!("Legacy import failed: {error:#}");
+                        }
+                    },
+                    Err(error) => {
+                        self.status = format!("Could not read legacy dump: {error}");
+                    }
+                }
+            }
+            ui.weak("Merges notebooks, sources, notes, embeddings, models, profiles, and episodes from a .surql export.");
+        });
         ui.label("Export/import copies content and settings, but not API keys: those remain in each machine's operating-system keyring.");
         ui.separator();
         ui.heading("Migration status");
-        ui.label("Implemented now: notebooks, sources, notes, insights, transformations, chat sessions, model/credential configuration, lexical and vector search, PDF/text/URL ingestion, speaker/episode profiles and podcast scripts.");
-        ui.label("Not yet implemented: exact provider parity across all 24 upstream providers, streaming responses, background job queue semantics, audio synthesis, migration/import from SurrealDB, and the original Next.js UI information architecture.");
+        ui.label("Implemented now: notebooks, sources, notes, insights, transformations, streaming chat, model/credential configuration, lexical and vector search, PDF/text/URL/audio ingestion, speaker/episode profiles, podcast scripts/audio, and legacy SurrealDB dump import.");
+        ui.label("Not yet implemented: exact provider parity for Azure/Vertex and specialized provider features, upstream background job queue semantics, chat checkpoint migration, citations, i18n, and the original Next.js UI information architecture.");
     }
 
     fn model_default_picker(&mut self, ui: &mut egui::Ui, label: &str, model_type: ModelType) {
@@ -1542,7 +1776,18 @@ impl OpenNotebookApp {
                 .default_transformation_model
                 .clone(),
             ModelType::Embedding => self.store.data.settings.default_embedding_model.clone(),
-            _ => None,
+            ModelType::TextToSpeech => self
+                .store
+                .data
+                .settings
+                .default_text_to_speech_model
+                .clone(),
+            ModelType::SpeechToText => self
+                .store
+                .data
+                .settings
+                .default_speech_to_text_model
+                .clone(),
         };
         let current_label = current
             .as_ref()
@@ -1580,7 +1825,14 @@ impl OpenNotebookApp {
                                     self.store.data.settings.default_embedding_model =
                                         Some(model.id.clone())
                                 }
-                                _ => {}
+                                ModelType::TextToSpeech => {
+                                    self.store.data.settings.default_text_to_speech_model =
+                                        Some(model.id.clone())
+                                }
+                                ModelType::SpeechToText => {
+                                    self.store.data.settings.default_speech_to_text_model =
+                                        Some(model.id.clone())
+                                }
                             }
                             self.save(format!("Default {label} model updated"));
                         }
@@ -1596,6 +1848,24 @@ impl OpenNotebookApp {
             let _ = tx.send(BackgroundEvent::UrlImport {
                 notebook_id,
                 url,
+                result,
+            });
+        });
+    }
+
+    fn start_audio_transcription(&mut self, ctx: &Context, notebook_id: Option<Id>, path: PathBuf) {
+        let Some((model, credential)) = self.selected_model(ModelType::SpeechToText) else {
+            self.status = "Configure a default speech-to-text model first".to_string();
+            return;
+        };
+        let path_string = path.display().to_string();
+        let label = format!("transcribing {path_string}");
+        self.spawn_with_context(ctx, label, move |tx| {
+            let result = ai::speech_to_text(&model, credential.as_ref(), &path)
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(BackgroundEvent::AudioTranscription {
+                notebook_id,
+                path: path_string,
                 result,
             });
         });
@@ -1638,9 +1908,24 @@ impl OpenNotebookApp {
                 .iter()
                 .map(|message| (message.role.clone(), message.content.clone())),
         );
-        self.spawn_with_context(ctx, "chat completion", move |tx| {
-            let result = ai::chat_completion(&model, credential.as_ref(), &messages)
-                .map_err(|error| format!("{error:#}"));
+        let repaint = ctx.clone();
+        self.spawn_with_context(ctx, "streaming chat completion", move |tx| {
+            let delta_tx = tx.clone();
+            let delta_session_id = session_id.clone();
+            let mut forward_delta = move |delta: &str| {
+                let _ = delta_tx.send(BackgroundEvent::ChatDelta {
+                    session_id: delta_session_id.clone(),
+                    delta: delta.to_string(),
+                });
+                repaint.request_repaint();
+            };
+            let result = ai::chat_completion_stream(
+                &model,
+                credential.as_ref(),
+                &messages,
+                &mut forward_delta,
+            )
+            .map_err(|error| format!("{error:#}"));
             let _ = tx.send(BackgroundEvent::Chat { session_id, result });
         });
     }
@@ -1882,6 +2167,58 @@ impl OpenNotebookApp {
             let _ = tx.send(BackgroundEvent::PodcastScript { episode_id, result });
         });
     }
+
+    fn start_podcast_audio(&mut self, ctx: &Context, episode_id: Id) {
+        let Some(episode) = self.store.data.podcast_episodes.get(&episode_id).cloned() else {
+            return;
+        };
+        if episode.script.trim().is_empty() {
+            self.status = "Generate a podcast script before synthesizing audio".to_string();
+            return;
+        }
+        let Some((model, credential)) = self.selected_model(ModelType::TextToSpeech) else {
+            self.status = "Configure a default text-to-speech model first".to_string();
+            return;
+        };
+        let voice = episode
+            .episode_profile_id
+            .as_ref()
+            .and_then(|profile_id| self.store.data.episode_profiles.get(profile_id))
+            .and_then(|profile| profile.speaker_profile_ids.first())
+            .and_then(|speaker_id| self.store.data.speaker_profiles.get(speaker_id))
+            .map(|speaker| speaker.voice.clone())
+            .or_else(|| {
+                self.store
+                    .data
+                    .speaker_profiles
+                    .values()
+                    .next()
+                    .map(|speaker| speaker.voice.clone())
+            })
+            .unwrap_or_else(|| "alloy".to_string());
+        let filename = format!("{}.mp3", sanitize_file_stem(&episode.title));
+        let Some(output_path) = rfd::FileDialog::new()
+            .set_file_name(filename)
+            .add_filter("MP3 audio", &["mp3"])
+            .save_file()
+        else {
+            return;
+        };
+        let output_string = output_path.display().to_string();
+        self.spawn_with_context(ctx, "synthesizing podcast audio", move |tx| {
+            let result = ai::text_to_speech(&model, credential.as_ref(), &episode.script, &voice)
+                .map_err(|error| format!("{error:#}"))
+                .and_then(|audio| {
+                    std::fs::write(&output_path, audio)
+                        .map_err(|error| format!("failed to write audio: {error}"))
+                });
+            let _ = tx.send(BackgroundEvent::PodcastAudio {
+                episode_id,
+                path: output_string,
+                result,
+            });
+        });
+    }
 }
 
 impl eframe::App for OpenNotebookApp {
@@ -1905,6 +2242,37 @@ impl eframe::App for OpenNotebookApp {
                 Tab::Settings => self.render_settings_tab(ui),
             });
         });
+    }
+}
+
+fn is_audio_path(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_lowercase()
+            .as_str(),
+        "mp3" | "wav" | "m4a" | "aac" | "flac" | "ogg" | "oga" | "opus" | "webm"
+    )
+}
+
+fn sanitize_file_stem(title: &str) -> String {
+    let sanitized = title
+        .chars()
+        .map(|character| {
+            if character.is_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    if sanitized.is_empty() {
+        "podcast-episode".to_string()
+    } else {
+        sanitized
     }
 }
 

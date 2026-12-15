@@ -1,6 +1,7 @@
 mod ai;
 mod app;
 mod import;
+mod legacy;
 mod model;
 mod search;
 mod store;

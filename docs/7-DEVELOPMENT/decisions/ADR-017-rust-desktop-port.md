@@ -16,10 +16,11 @@ Introduce a native Rust application in the repository root (`Cargo.toml`, `src/`
 
 - `eframe`/`egui` supplies the native desktop interface without a TypeScript or browser runtime.
 - A versioned JSON workspace provides embedded persistence for the initial port. It is a migration substrate, not a commitment that JSON remains the final storage engine.
-- Provider calls use direct Rust HTTP clients. OpenAI, OpenAI-compatible endpoints, Anthropic chat, and Ollama are represented first because they cover hosted and local operation without reimplementing every upstream provider at once.
+- Provider calls use direct Rust HTTP clients. Most hosted OpenAI-compatible providers share one protocol adapter, Anthropic and Anthropic-compatible endpoints have a separate adapter, Ollama covers local operation, and Cohere uses its native v2 API. Azure and Vertex remain explicitly limited because their deployment/OAuth configuration does not fit the simplified credential model yet.
+- Legacy migration accepts a SurrealDB export file and reconstructs notebooks, sources, notes, embeddings, transformations, model metadata, profiles, episodes, and relationship edges. Chat message checkpoints remain outside that import because upstream stores them in SQLite.
 - API keys are stored through the operating-system keyring. The workspace file stores credential metadata and `has_api_key`, never the secret value.
 - Lexical search is local. Vector search uses configured embedding providers and stores embeddings beside the indexed entities.
-- Podcast generation currently stops at script generation. Audio synthesis remains represented in the domain model until a text-to-speech backend is ported.
+- Chat uses provider streaming where supported and preserves partial output if generation is interrupted. Audio files can be transcribed into sources through speech-to-text providers, and podcast scripts can be synthesized to MP3 through text-to-speech providers.
 - The Python/TypeScript implementation remains in the fork during migration as the behavior reference and compatibility source. Removing it before feature parity would make the port less complete, not more pure.
 
 ## Alternatives considered
@@ -32,6 +33,6 @@ Introduce a native Rust application in the repository root (`Cargo.toml`, `src/`
 ## Consequences
 
 - The port can be built with `cargo run`/`cargo build --release` on a machine with Rust and no Python, Node.js, Docker, or SurrealDB service.
-- Feature parity is explicit migration work rather than an assumption. Known gaps include all 24 upstream providers, streaming responses, exact background-job semantics, audio ingestion and synthesis, migrations from existing SurrealDB installations, citations, internationalization, and the upstream UI's full information architecture.
+- Feature parity is explicit migration work rather than an assumption. Known gaps include exact Azure/Vertex authentication behavior, provider-specific specialized features, upstream background-job semantics, SQLite chat-checkpoint migration, citations, internationalization, and the upstream UI's full information architecture. A `.surql` export can now be imported into the desktop workspace, but encrypted upstream API keys cannot be decrypted and must be re-entered.
 - Large workspaces may outgrow whole-file JSON persistence. When the schema stabilizes, the storage layer should move behind a repository trait so a pure-Rust embedded database or SQLite-compatible backend can replace it without rewriting the UI.
 - Because credentials live in the OS keyring, copying a workspace file to another machine does not copy API keys. Users must re-enter or separately migrate credentials.

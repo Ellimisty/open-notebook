@@ -24,6 +24,7 @@ Or all at once: `make start-all` (status: `make status`, stop: `make stop-all`).
 - Frontend (inside `frontend/`): `npm run lint` · `npm run test` · `npm run build`
 - CI runs `uv run ruff check .`, `uv run ruff format --check .`, mypy, pytest and, in `frontend/`, `npm run lint`, `npm run test:coverage` and `npm run build`; all must pass
 - Docker release: `make docker-release` (see `.github/RELEASE_PROCESS.md`)
+- Rust desktop port: `cargo fmt --check` · `cargo check --locked` · `cargo clippy --locked -- -D warnings` · `cargo test --locked`
 
 ## Hard rules
 

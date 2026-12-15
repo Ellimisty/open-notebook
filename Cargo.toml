@@ -13,7 +13,7 @@ eframe = "0.38.0"
 egui = "0.38.0"
 keyring = "4.2"
 pdf-extract = "0.12"
-reqwest = { version = "0.12.15", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+reqwest = { version = "0.12.15", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
 rfd = "0.15"
 scraper = "0.29"
 serde = { version = "1.0", features = ["derive"] }

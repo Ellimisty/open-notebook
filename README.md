@@ -108,9 +108,9 @@ cargo run
 cargo build --release
 ```
 
-The Rust application currently includes notebooks, text/PDF/HTML/URL source ingestion, notes, reusable transformations, notebook and source chat, lexical search, provider-backed vector embeddings/search, model and credential management, speaker/episode profiles, and podcast-script generation. API keys are stored in the operating-system keyring, not in workspace JSON.
+The Rust application currently includes notebooks, text/PDF/HTML/URL/audio source ingestion, notes, reusable transformations, streaming notebook and source chat, lexical search, provider-backed vector embeddings/search, broad provider endpoint definitions, model and credential management, speaker/episode profiles, podcast-script generation, text-to-speech podcast audio export, and migration import from a SurrealDB `.surql` export. API keys are stored in the operating-system keyring, not in workspace JSON.
 
-This is a migration milestone rather than full upstream feature parity. Not yet ported: every provider integration, streaming chat, background-job parity, audio transcription/synthesis, SurrealDB migration/import, citations, i18n, and the complete Next.js UI behavior. The original implementation remains in the repository as the migration reference. The architectural decision is recorded in [ADR-017](docs/7-DEVELOPMENT/decisions/ADR-017-rust-desktop-port.md).
+This is a migration milestone rather than full upstream feature parity. Not yet ported: exact Azure/Vertex authentication behavior, some provider-specific specialized features, upstream background-job queue semantics, SQLite chat-checkpoint migration, citations, i18n, and the complete Next.js UI behavior. Legacy SurrealDB imports merge content and metadata, but encrypted upstream API keys cannot be decrypted and must be re-entered. The original implementation remains in the repository as the migration reference. The architectural decision is recorded in [ADR-017](docs/7-DEVELOPMENT/decisions/ADR-017-rust-desktop-port.md).
 
 ---
 

@@ -256,7 +256,27 @@ pub enum ProviderKind {
     OpenAi,
     OpenAiCompatible,
     Anthropic,
+    AnthropicCompatible,
     Ollama,
+    Omlx,
+    Google,
+    Groq,
+    Mistral,
+    DeepSeek,
+    Xai,
+    OpenRouter,
+    Dashscope,
+    MiniMax,
+    Novita,
+    SiliconFlow,
+    Zai,
+    Ppq,
+    Cohere,
+    Voyage,
+    ElevenLabs,
+    Deepgram,
+    Azure,
+    Vertex,
 }
 
 impl ProviderKind {
@@ -265,17 +285,153 @@ impl ProviderKind {
             Self::OpenAi => "OpenAI",
             Self::OpenAiCompatible => "OpenAI-compatible",
             Self::Anthropic => "Anthropic",
+            Self::AnthropicCompatible => "Anthropic-compatible",
             Self::Ollama => "Ollama",
+            Self::Omlx => "OMLX",
+            Self::Google => "Google Gemini",
+            Self::Groq => "Groq",
+            Self::Mistral => "Mistral",
+            Self::DeepSeek => "DeepSeek",
+            Self::Xai => "xAI",
+            Self::OpenRouter => "OpenRouter",
+            Self::Dashscope => "DashScope",
+            Self::MiniMax => "MiniMax",
+            Self::Novita => "Novita",
+            Self::SiliconFlow => "SiliconFlow",
+            Self::Zai => "Z.ai",
+            Self::Ppq => "PPQ",
+            Self::Cohere => "Cohere",
+            Self::Voyage => "Voyage",
+            Self::ElevenLabs => "ElevenLabs",
+            Self::Deepgram => "Deepgram",
+            Self::Azure => "Azure OpenAI",
+            Self::Vertex => "Google Vertex AI",
         }
     }
 
-    pub fn all() -> [Self; 4] {
-        [
+    pub fn all() -> Vec<Self> {
+        vec![
             Self::OpenAi,
+            Self::Ollama,
             Self::OpenAiCompatible,
             Self::Anthropic,
-            Self::Ollama,
+            Self::AnthropicCompatible,
+            Self::Google,
+            Self::Groq,
+            Self::Mistral,
+            Self::DeepSeek,
+            Self::Xai,
+            Self::OpenRouter,
+            Self::Dashscope,
+            Self::MiniMax,
+            Self::Novita,
+            Self::SiliconFlow,
+            Self::Zai,
+            Self::Ppq,
+            Self::Cohere,
+            Self::Voyage,
+            Self::ElevenLabs,
+            Self::Deepgram,
+            Self::Omlx,
+            Self::Azure,
+            Self::Vertex,
         ]
+    }
+
+    pub fn uses_openai_protocol(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenAi
+                | Self::OpenAiCompatible
+                | Self::Omlx
+                | Self::Google
+                | Self::Groq
+                | Self::Mistral
+                | Self::DeepSeek
+                | Self::Xai
+                | Self::OpenRouter
+                | Self::Dashscope
+                | Self::MiniMax
+                | Self::Novita
+                | Self::SiliconFlow
+                | Self::Zai
+                | Self::Ppq
+        )
+    }
+
+    pub fn uses_anthropic_protocol(&self) -> bool {
+        matches!(self, Self::Anthropic | Self::AnthropicCompatible)
+    }
+
+    pub fn default_base_url(&self) -> &'static str {
+        match self {
+            Self::OpenAi => "https://api.openai.com/v1",
+            Self::OpenAiCompatible => "",
+            Self::Anthropic => "https://api.anthropic.com",
+            Self::AnthropicCompatible => "",
+            Self::Ollama => "http://127.0.0.1:11434",
+            Self::Omlx => "http://127.0.0.1:11435/v1",
+            Self::Google => "https://generativelanguage.googleapis.com/v1beta/openai",
+            Self::Groq => "https://api.groq.com/openai/v1",
+            Self::Mistral => "https://api.mistral.ai/v1",
+            Self::DeepSeek => "https://api.deepseek.com/v1",
+            Self::Xai => "https://api.x.ai/v1",
+            Self::OpenRouter => "https://openrouter.ai/api/v1",
+            Self::Dashscope => "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            Self::MiniMax => "https://api.minimax.io/v1",
+            Self::Novita => "https://api.novita.ai/v3/openai",
+            Self::SiliconFlow => "https://api.siliconflow.com/v1",
+            Self::Zai => "https://api.z.ai/api/paas/v4",
+            Self::Ppq => "https://api.ppq.ai/v1",
+            Self::Cohere => "https://api.cohere.ai",
+            Self::Voyage => "https://api.voyageai.com/v1",
+            Self::ElevenLabs => "https://api.elevenlabs.io/v1",
+            Self::Deepgram => "https://api.deepgram.com/v1",
+            Self::Azure => "",
+            Self::Vertex => "",
+        }
+    }
+
+    pub fn supports_chat(&self) -> bool {
+        self.uses_openai_protocol()
+            || self.uses_anthropic_protocol()
+            || matches!(self, Self::Ollama | Self::Cohere)
+    }
+
+    pub fn supports_embeddings(&self) -> bool {
+        matches!(self, Self::Ollama | Self::Voyage | Self::Cohere) || self.uses_openai_protocol()
+    }
+
+    pub fn supports_text_to_speech(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenAi | Self::OpenAiCompatible | Self::Ppq | Self::ElevenLabs | Self::Deepgram
+        )
+    }
+
+    pub fn supports_speech_to_text(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenAi | Self::OpenAiCompatible | Self::Ppq | Self::Deepgram
+        )
+    }
+
+    pub fn implementation_note(&self) -> Option<&'static str> {
+        match self {
+            Self::Azure => Some(
+                "Azure OpenAI requires deployment-specific endpoint and api-version handling; use OpenAI-compatible until the dedicated Azure adapter lands.",
+            ),
+            Self::Vertex => Some(
+                "Vertex AI requires Google service-account OAuth; use Gemini's OpenAI-compatible endpoint until the dedicated Vertex adapter lands.",
+            ),
+            Self::Voyage => Some("Voyage is embeddings-only."),
+            Self::MiniMax => Some(
+                "MiniMax chat uses its OpenAI-compatible endpoint; dedicated MiniMax speech synthesis is not yet implemented.",
+            ),
+            Self::ElevenLabs => Some("ElevenLabs is audio-only in this port."),
+            Self::Deepgram => Some("Deepgram is audio-only in this port."),
+            _ => None,
+        }
     }
 }
 
@@ -376,6 +532,10 @@ pub struct Settings {
     pub default_transformation_model: Option<Id>,
     pub default_embedding_model: Option<Id>,
     pub default_podcast_model: Option<Id>,
+    #[serde(default)]
+    pub default_text_to_speech_model: Option<Id>,
+    #[serde(default)]
+    pub default_speech_to_text_model: Option<Id>,
     pub chunk_size: usize,
     pub chunk_overlap: usize,
     pub context_token_budget: usize,
@@ -388,6 +548,8 @@ impl Default for Settings {
             default_transformation_model: None,
             default_embedding_model: None,
             default_podcast_model: None,
+            default_text_to_speech_model: None,
+            default_speech_to_text_model: None,
             chunk_size: 1600,
             chunk_overlap: 240,
             context_token_budget: 24_000,
@@ -454,6 +616,7 @@ impl EpisodeProfile {
 pub enum EpisodeStatus {
     Draft,
     ScriptReady,
+    AudioReady,
     AudioUnavailable,
     Failed(String),
 }

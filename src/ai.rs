@@ -1,8 +1,11 @@
-use crate::model::{Credential, ModelConfig, ProviderKind};
+use crate::model::{Credential, ModelConfig, ModelType, ProviderKind};
 use anyhow::{Context, Result, anyhow};
 use keyring::Entry;
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, multipart};
 use serde_json::{Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
 use std::time::Duration;
 
 const KEYRING_SERVICE: &str = "open-notebook-rust";
@@ -45,12 +48,39 @@ pub fn chat_completion(
     messages: &[(String, String)],
 ) -> Result<String> {
     let client = http_client()?;
-    match model.provider {
-        ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => {
-            openai_compatible_chat(&client, model, credential, messages)
-        }
-        ProviderKind::Ollama => ollama_chat(&client, model, credential, messages),
-        ProviderKind::Anthropic => anthropic_chat(&client, model, credential, messages),
+    if model.provider == ProviderKind::Cohere {
+        cohere_chat(&client, model, credential, messages)
+    } else if model.provider.uses_openai_protocol() {
+        openai_compatible_chat(&client, model, credential, messages)
+    } else if model.provider.uses_anthropic_protocol() {
+        anthropic_chat(&client, model, credential, messages)
+    } else if model.provider == ProviderKind::Ollama {
+        ollama_chat(&client, model, credential, messages)
+    } else {
+        Err(unsupported("chat", model))
+    }
+}
+
+pub fn chat_completion_stream<F>(
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    messages: &[(String, String)],
+    on_delta: &mut F,
+) -> Result<String>
+where
+    F: FnMut(&str),
+{
+    let client = http_client()?;
+    if model.provider == ProviderKind::Cohere {
+        cohere_chat_stream(&client, model, credential, messages, on_delta)
+    } else if model.provider.uses_openai_protocol() {
+        openai_compatible_chat_stream(&client, model, credential, messages, on_delta)
+    } else if model.provider.uses_anthropic_protocol() {
+        anthropic_chat_stream(&client, model, credential, messages, on_delta)
+    } else if model.provider == ProviderKind::Ollama {
+        ollama_chat_stream(&client, model, credential, messages, on_delta)
+    } else {
+        Err(unsupported("streaming chat", model))
     }
 }
 
@@ -60,64 +90,67 @@ pub fn embedding(
     input: &str,
 ) -> Result<Vec<f32>> {
     let client = http_client()?;
+    if model.provider == ProviderKind::Ollama {
+        return ollama_embedding(&client, model, credential, input);
+    }
+    if model.provider == ProviderKind::Cohere {
+        return cohere_embedding(&client, model, credential, input);
+    }
+    if !(model.provider.uses_openai_protocol() || model.provider == ProviderKind::Voyage) {
+        return Err(unsupported("embeddings", model));
+    }
+    let url = format!("{}/embeddings", base_url(model, credential));
+    let body = json!({ "model": model.model, "input": input });
+    let response = authorized(client.post(url), model, credential)?
+        .json(&body)
+        .send()
+        .context("embedding request failed")?;
+    let value = response_json(response, "embedding")?;
+    value
+        .pointer("/data/0/embedding")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("embedding response did not contain data[0].embedding"))?
+        .iter()
+        .map(|value| {
+            value
+                .as_f64()
+                .map(|number| number as f32)
+                .ok_or_else(|| anyhow!("embedding contains a non-numeric value"))
+        })
+        .collect()
+}
+
+pub fn text_to_speech(
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    input: &str,
+    voice: &str,
+) -> Result<Vec<u8>> {
+    let client = http_client()?;
     match model.provider {
-        ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => {
-            let url = format!("{}/embeddings", base_url(model, credential));
-            let body = json!({ "model": model.model, "input": input });
-            let response = authorized(client.post(url), model, credential)?
-                .json(&body)
-                .send()
-                .context("embedding request failed")?;
-            let value = response_json(response, "embedding")?;
-            value
-                .pointer("/data/0/embedding")
-                .and_then(Value::as_array)
-                .ok_or_else(|| anyhow!("embedding response did not contain data[0].embedding"))?
-                .iter()
-                .map(|value| {
-                    value
-                        .as_f64()
-                        .map(|number| number as f32)
-                        .ok_or_else(|| anyhow!("embedding contains a non-numeric value"))
-                })
-                .collect()
+        ProviderKind::OpenAi | ProviderKind::OpenAiCompatible | ProviderKind::Ppq => {
+            openai_text_to_speech(&client, model, credential, input, voice)
         }
-        ProviderKind::Ollama => {
-            let root = base_url(model, credential);
-            let body = json!({ "model": model.model, "input": input });
-            let response = client
-                .post(format!("{root}/api/embed"))
-                .json(&body)
-                .send()
-                .context("Ollama embedding request failed")?;
-            let value = response_json(response, "Ollama embedding")?;
-            if let Some(values) = value.pointer("/embeddings/0").and_then(Value::as_array) {
-                return values
-                    .iter()
-                    .map(|value| {
-                        value
-                            .as_f64()
-                            .map(|number| number as f32)
-                            .ok_or_else(|| anyhow!("embedding contains a non-numeric value"))
-                    })
-                    .collect();
-            }
-            value
-                .get("embedding")
-                .and_then(Value::as_array)
-                .ok_or_else(|| anyhow!("Ollama embedding response did not contain embeddings"))?
-                .iter()
-                .map(|value| {
-                    value
-                        .as_f64()
-                        .map(|number| number as f32)
-                        .ok_or_else(|| anyhow!("embedding contains a non-numeric value"))
-                })
-                .collect()
+        ProviderKind::ElevenLabs => {
+            elevenlabs_text_to_speech(&client, model, credential, input, voice)
         }
-        ProviderKind::Anthropic => Err(anyhow!(
-            "Anthropic does not expose an embedding API compatible with this port"
-        )),
+        ProviderKind::Deepgram => deepgram_text_to_speech(&client, model, credential, input),
+        _ => Err(unsupported("text to speech", model)),
+    }
+}
+
+pub fn speech_to_text(
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    path: &Path,
+) -> Result<String> {
+    let client = http_client()?;
+    match model.provider {
+        ProviderKind::OpenAi | ProviderKind::OpenAiCompatible | ProviderKind::Ppq => {
+            openai_speech_to_text(&client, model, credential, path)
+        }
+        ProviderKind::Deepgram => deepgram_speech_to_text(&client, model, credential, path),
+        _ => Err(unsupported("speech to text", model)),
     }
 }
 
@@ -126,8 +159,16 @@ pub fn test_model_connection(
     credential: Option<&Credential>,
 ) -> Result<String> {
     match model.model_type {
-        crate::model::ModelType::Embedding => embedding(model, credential, "connection test")
+        ModelType::Embedding => embedding(model, credential, "connection test")
             .map(|vector| format!("Embedding model responded with {} dimensions", vector.len())),
+        ModelType::TextToSpeech => text_to_speech(model, credential, "ok", "alloy")
+            .map(|audio| format!("Text-to-speech model returned {} audio bytes", audio.len())),
+        ModelType::SpeechToText if model.provider.supports_speech_to_text() => Ok(
+            "Speech-to-text provider is configured; import an audio file to test transcription"
+                .to_string(),
+        ),
+        ModelType::SpeechToText => Err(unsupported("speech to text", model)),
+        _ if !model.provider.supports_chat() => Err(unsupported("chat", model)),
         _ => chat_completion(
             model,
             credential,
@@ -145,7 +186,7 @@ fn openai_compatible_chat(
     let url = format!("{}/chat/completions", base_url(model, credential));
     let body = json!({
         "model": model.model,
-        "messages": messages.iter().map(|(role, content)| json!({"role": role, "content": content})).collect::<Vec<_>>(),
+        "messages": openai_messages(messages),
         "temperature": 0.2,
     });
     let response = authorized(client.post(url), model, credential)?
@@ -177,29 +218,50 @@ fn openai_compatible_chat(
     ))
 }
 
-fn ollama_chat(
+fn openai_compatible_chat_stream<F>(
     client: &Client,
     model: &ModelConfig,
     credential: Option<&Credential>,
     messages: &[(String, String)],
-) -> Result<String> {
-    let url = format!("{}/api/chat", base_url(model, credential));
+    on_delta: &mut F,
+) -> Result<String>
+where
+    F: FnMut(&str),
+{
+    let url = format!("{}/chat/completions", base_url(model, credential));
     let body = json!({
         "model": model.model,
-        "messages": messages.iter().map(|(role, content)| json!({"role": role, "content": content})).collect::<Vec<_>>(),
-        "stream": false,
+        "messages": openai_messages(messages),
+        "temperature": 0.2,
+        "stream": true,
     });
-    let response = client
-        .post(url)
+    let response = authorized(client.post(url), model, credential)?
         .json(&body)
         .send()
-        .context("Ollama chat request failed")?;
-    let value = response_json(response, "Ollama chat")?;
-    value
-        .pointer("/message/content")
-        .and_then(Value::as_str)
-        .map(strip_thinking)
-        .ok_or_else(|| anyhow!("Ollama response did not contain message.content"))
+        .context("streaming chat request failed")?;
+    let response = ensure_success(response, "streaming chat")?;
+    let mut output = String::new();
+    for line in BufReader::new(response).lines() {
+        let line = line.context("failed while reading streaming chat response")?;
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            break;
+        }
+        if let Some(delta) = parse_openai_stream_data(data) {
+            output.push_str(&delta);
+            on_delta(&delta);
+        }
+    }
+    if output.is_empty() {
+        Err(anyhow!(
+            "streaming chat completed without content; the endpoint may not support SSE streaming"
+        ))
+    } else {
+        Ok(strip_thinking(&output))
+    }
 }
 
 fn anthropic_chat(
@@ -208,18 +270,7 @@ fn anthropic_chat(
     credential: Option<&Credential>,
     messages: &[(String, String)],
 ) -> Result<String> {
-    let root = base_url(model, credential);
-    let system = messages
-        .iter()
-        .filter(|(role, _)| role == "system")
-        .map(|(_, content)| content.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let anthropic_messages = messages
-        .iter()
-        .filter(|(role, _)| role != "system")
-        .map(|(role, content)| json!({"role": if role == "assistant" { "assistant" } else { "user" }, "content": content}))
-        .collect::<Vec<_>>();
+    let (system, anthropic_messages) = anthropic_messages(messages);
     let mut body = json!({
         "model": model.model,
         "max_tokens": 4096,
@@ -229,7 +280,10 @@ fn anthropic_chat(
         body["system"] = Value::String(system);
     }
     let mut request = client
-        .post(format!("{root}/v1/messages"))
+        .post(format!(
+            "{}/v1/messages",
+            anthropic_base_url(model, credential)
+        ))
         .header("anthropic-version", "2023-06-01")
         .json(&body);
     if let Some(key) = credential_key(model, credential)? {
@@ -255,9 +309,504 @@ fn anthropic_chat(
     }
 }
 
+fn anthropic_chat_stream<F>(
+    client: &Client,
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    messages: &[(String, String)],
+    on_delta: &mut F,
+) -> Result<String>
+where
+    F: FnMut(&str),
+{
+    let (system, anthropic_messages) = anthropic_messages(messages);
+    let mut body = json!({
+        "model": model.model,
+        "max_tokens": 4096,
+        "messages": anthropic_messages,
+        "stream": true,
+    });
+    if !system.is_empty() {
+        body["system"] = Value::String(system);
+    }
+    let mut request = client
+        .post(format!(
+            "{}/v1/messages",
+            anthropic_base_url(model, credential)
+        ))
+        .header("anthropic-version", "2023-06-01")
+        .json(&body);
+    if let Some(key) = credential_key(model, credential)? {
+        request = request.header("x-api-key", key);
+    }
+    let response = request
+        .send()
+        .context("Anthropic streaming request failed")?;
+    let response = ensure_success(response, "Anthropic streaming chat")?;
+    let mut output = String::new();
+    for line in BufReader::new(response).lines() {
+        let line = line.context("failed while reading Anthropic stream")?;
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        if let Some(delta) = parse_anthropic_stream_data(data.trim()) {
+            output.push_str(&delta);
+            on_delta(&delta);
+        }
+    }
+    if output.is_empty() {
+        Err(anyhow!("Anthropic stream completed without text content"))
+    } else {
+        Ok(strip_thinking(&output))
+    }
+}
+
+fn cohere_chat(
+    client: &Client,
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    messages: &[(String, String)],
+) -> Result<String> {
+    let body = json!({
+        "model": model.model,
+        "messages": cohere_messages(messages),
+        "temperature": 0.2,
+    });
+    let response = authorized(
+        client.post(format!("{}/v2/chat", base_url(model, credential))),
+        model,
+        credential,
+    )?
+    .json(&body)
+    .send()
+    .context("Cohere chat request failed")?;
+    let value = response_json(response, "Cohere chat")?;
+    let text = value
+        .pointer("/message/content")
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default();
+    if text.is_empty() {
+        Err(anyhow!("Cohere response did not contain text content"))
+    } else {
+        Ok(strip_thinking(&text))
+    }
+}
+
+fn cohere_chat_stream<F>(
+    client: &Client,
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    messages: &[(String, String)],
+    on_delta: &mut F,
+) -> Result<String>
+where
+    F: FnMut(&str),
+{
+    let body = json!({
+        "model": model.model,
+        "messages": cohere_messages(messages),
+        "temperature": 0.2,
+        "stream": true,
+    });
+    let response = authorized(
+        client.post(format!("{}/v2/chat", base_url(model, credential))),
+        model,
+        credential,
+    )?
+    .json(&body)
+    .send()
+    .context("Cohere streaming chat request failed")?;
+    let response = ensure_success(response, "Cohere streaming chat")?;
+    let mut output = String::new();
+    for line in BufReader::new(response).lines() {
+        let line = line.context("failed while reading Cohere stream")?;
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        if let Some(delta) = parse_cohere_stream_data(data.trim()) {
+            output.push_str(&delta);
+            on_delta(&delta);
+        }
+    }
+    if output.is_empty() {
+        Err(anyhow!("Cohere stream completed without text content"))
+    } else {
+        Ok(strip_thinking(&output))
+    }
+}
+
+fn cohere_embedding(
+    client: &Client,
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    input: &str,
+) -> Result<Vec<f32>> {
+    let body = json!({
+        "model": model.model,
+        "texts": [input],
+        "input_type": "search_document",
+        "embedding_types": ["float"],
+    });
+    let response = authorized(
+        client.post(format!("{}/v2/embed", base_url(model, credential))),
+        model,
+        credential,
+    )?
+    .json(&body)
+    .send()
+    .context("Cohere embedding request failed")?;
+    let value = response_json(response, "Cohere embedding")?;
+    let values = value
+        .pointer("/embeddings/float/0")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("Cohere response did not contain embeddings.float[0]"))?;
+    values
+        .iter()
+        .map(|value| {
+            value
+                .as_f64()
+                .map(|number| number as f32)
+                .ok_or_else(|| anyhow!("embedding contains a non-numeric value"))
+        })
+        .collect()
+}
+
+fn ollama_chat(
+    client: &Client,
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    messages: &[(String, String)],
+) -> Result<String> {
+    let url = format!("{}/api/chat", base_url(model, credential));
+    let body = json!({
+        "model": model.model,
+        "messages": openai_messages(messages),
+        "stream": false,
+    });
+    let response = client
+        .post(url)
+        .json(&body)
+        .send()
+        .context("Ollama chat request failed")?;
+    let value = response_json(response, "Ollama chat")?;
+    value
+        .pointer("/message/content")
+        .and_then(Value::as_str)
+        .map(strip_thinking)
+        .ok_or_else(|| anyhow!("Ollama response did not contain message.content"))
+}
+
+fn ollama_chat_stream<F>(
+    client: &Client,
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    messages: &[(String, String)],
+    on_delta: &mut F,
+) -> Result<String>
+where
+    F: FnMut(&str),
+{
+    let url = format!("{}/api/chat", base_url(model, credential));
+    let body = json!({
+        "model": model.model,
+        "messages": openai_messages(messages),
+        "stream": true,
+    });
+    let response = client
+        .post(url)
+        .json(&body)
+        .send()
+        .context("Ollama streaming chat request failed")?;
+    let response = ensure_success(response, "Ollama streaming chat")?;
+    let mut output = String::new();
+    for line in BufReader::new(response).lines() {
+        let line = line.context("failed while reading Ollama stream")?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_str(&line).context("invalid Ollama stream JSON")?;
+        if let Some(delta) = value.pointer("/message/content").and_then(Value::as_str) {
+            output.push_str(delta);
+            on_delta(delta);
+        }
+        if value.get("done").and_then(Value::as_bool) == Some(true) {
+            break;
+        }
+    }
+    if output.is_empty() {
+        Err(anyhow!("Ollama stream completed without content"))
+    } else {
+        Ok(strip_thinking(&output))
+    }
+}
+
+fn ollama_embedding(
+    client: &Client,
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    input: &str,
+) -> Result<Vec<f32>> {
+    let root = base_url(model, credential);
+    let body = json!({ "model": model.model, "input": input });
+    let response = client
+        .post(format!("{root}/api/embed"))
+        .json(&body)
+        .send()
+        .context("Ollama embedding request failed")?;
+    let value = response_json(response, "Ollama embedding")?;
+    let values = value
+        .pointer("/embeddings/0")
+        .and_then(Value::as_array)
+        .or_else(|| value.get("embedding").and_then(Value::as_array))
+        .ok_or_else(|| anyhow!("Ollama embedding response did not contain embeddings"))?;
+    values
+        .iter()
+        .map(|value| {
+            value
+                .as_f64()
+                .map(|number| number as f32)
+                .ok_or_else(|| anyhow!("embedding contains a non-numeric value"))
+        })
+        .collect()
+}
+
+fn openai_text_to_speech(
+    client: &Client,
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    input: &str,
+    voice: &str,
+) -> Result<Vec<u8>> {
+    let voice = if voice.trim().is_empty() || voice == "default" {
+        "alloy"
+    } else {
+        voice.trim()
+    };
+    let body = json!({
+        "model": model.model,
+        "input": input,
+        "voice": voice,
+        "response_format": "mp3",
+    });
+    let response = authorized(
+        client.post(format!("{}/audio/speech", base_url(model, credential))),
+        model,
+        credential,
+    )?
+    .json(&body)
+    .send()
+    .context("text-to-speech request failed")?;
+    let response = ensure_success(response, "text to speech")?;
+    response
+        .bytes()
+        .context("failed to read generated audio")
+        .map(|bytes| bytes.to_vec())
+}
+
+fn elevenlabs_text_to_speech(
+    client: &Client,
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    input: &str,
+    voice: &str,
+) -> Result<Vec<u8>> {
+    let voice = if voice.trim().is_empty() || voice == "default" {
+        "21m00Tcm4TlvDq8ikWAM"
+    } else {
+        voice.trim()
+    };
+    let root = base_url(model, credential);
+    let mut request = client
+        .post(format!("{root}/text-to-speech/{voice}"))
+        .query(&[("output_format", "mp3_44100_128")])
+        .json(&json!({ "text": input, "model_id": model.model }));
+    if let Some(key) = credential_key(model, credential)? {
+        request = request.header("xi-api-key", key);
+    }
+    let response = request.send().context("ElevenLabs request failed")?;
+    let response = ensure_success(response, "ElevenLabs text to speech")?;
+    response
+        .bytes()
+        .context("failed to read generated audio")
+        .map(|bytes| bytes.to_vec())
+}
+
+fn deepgram_text_to_speech(
+    client: &Client,
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    input: &str,
+) -> Result<Vec<u8>> {
+    let mut request = client
+        .post(format!("{}/speak", base_url(model, credential)))
+        .query(&[("model", model.model.as_str())])
+        .json(&json!({ "text": input }));
+    if let Some(key) = credential_key(model, credential)? {
+        request = request.header("Authorization", format!("Token {key}"));
+    }
+    let response = request.send().context("Deepgram speech request failed")?;
+    let response = ensure_success(response, "Deepgram text to speech")?;
+    response
+        .bytes()
+        .context("failed to read generated audio")
+        .map(|bytes| bytes.to_vec())
+}
+
+fn openai_speech_to_text(
+    client: &Client,
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    path: &Path,
+) -> Result<String> {
+    let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("audio.bin")
+        .to_string();
+    let mime = mime_for_audio_path(path);
+    let file = multipart::Part::bytes(bytes)
+        .file_name(filename)
+        .mime_str(mime)
+        .context("unsupported audio content type")?;
+    let form = multipart::Form::new()
+        .text("model", model.model.clone())
+        .part("file", file);
+    let response = authorized(
+        client.post(format!(
+            "{}/audio/transcriptions",
+            base_url(model, credential)
+        )),
+        model,
+        credential,
+    )?
+    .multipart(form)
+    .send()
+    .context("speech-to-text request failed")?;
+    let value = response_json(response, "speech to text")?;
+    value
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("speech-to-text response did not contain text"))
+}
+
+fn deepgram_speech_to_text(
+    client: &Client,
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    path: &Path,
+) -> Result<String> {
+    let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let mut request = client
+        .post(format!("{}/listen", base_url(model, credential)))
+        .query(&[("model", model.model.as_str())])
+        .header(reqwest::header::CONTENT_TYPE, mime_for_audio_path(path))
+        .body(bytes);
+    if let Some(key) = credential_key(model, credential)? {
+        request = request.header("Authorization", format!("Token {key}"));
+    }
+    let response = request.send().context("Deepgram transcription failed")?;
+    let value = response_json(response, "Deepgram transcription")?;
+    value
+        .pointer("/results/channels/0/alternatives/0/transcript")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("Deepgram response did not contain a transcript"))
+}
+
+fn cohere_messages(messages: &[(String, String)]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|(role, content)| {
+            let role = match role.as_str() {
+                "assistant" => "assistant",
+                "system" => "system",
+                _ => "user",
+            };
+            json!({"role": role, "content": content})
+        })
+        .collect()
+}
+
+fn openai_messages(messages: &[(String, String)]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|(role, content)| json!({"role": role, "content": content}))
+        .collect()
+}
+
+fn anthropic_messages(messages: &[(String, String)]) -> (String, Vec<Value>) {
+    let system = messages
+        .iter()
+        .filter(|(role, _)| role == "system")
+        .map(|(_, content)| content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let anthropic_messages = messages
+        .iter()
+        .filter(|(role, _)| role != "system")
+        .map(|(role, content)| {
+            json!({"role": if role == "assistant" { "assistant" } else { "user" }, "content": content})
+        })
+        .collect::<Vec<_>>();
+    (system, anthropic_messages)
+}
+
+fn parse_openai_stream_data(data: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(data).ok()?;
+    if let Some(delta) = value
+        .pointer("/choices/0/delta/content")
+        .and_then(Value::as_str)
+    {
+        return Some(delta.to_string());
+    }
+    let parts = value
+        .pointer("/choices/0/delta/content")
+        .and_then(Value::as_array)?;
+    let text = parts
+        .iter()
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("");
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn parse_cohere_stream_data(data: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(data).ok()?;
+    if let Some(text) = value
+        .pointer("/delta/message/content/text")
+        .and_then(Value::as_str)
+    {
+        return Some(text.to_string());
+    }
+    value
+        .pointer("/delta/message/content/0/text")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn parse_anthropic_stream_data(data: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(data).ok()?;
+    if value.get("type").and_then(Value::as_str) != Some("content_block_delta") {
+        return None;
+    }
+    value
+        .pointer("/delta/text")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 fn http_client() -> Result<Client> {
     Client::builder()
-        .timeout(Duration::from_secs(180))
+        .timeout(Duration::from_secs(300))
         .connect_timeout(Duration::from_secs(20))
         .build()
         .context("failed to construct HTTP client")
@@ -289,13 +838,7 @@ fn base_url(model: &ModelConfig, credential: Option<&Credential>) -> String {
     let configured = credential
         .map(|credential| credential.base_url.trim())
         .filter(|value| !value.is_empty());
-    let default = match model.provider {
-        ProviderKind::OpenAi => "https://api.openai.com/v1",
-        ProviderKind::Anthropic => "https://api.anthropic.com",
-        ProviderKind::Ollama => "http://127.0.0.1:11434",
-        ProviderKind::OpenAiCompatible => "",
-    };
-    let base = configured.unwrap_or(default);
+    let base = configured.unwrap_or_else(|| model.provider.default_base_url());
     if base.is_empty() && model.provider == ProviderKind::OpenAiCompatible {
         "http://127.0.0.1:1234/v1".to_string()
     } else {
@@ -303,18 +846,69 @@ fn base_url(model: &ModelConfig, credential: Option<&Credential>) -> String {
     }
 }
 
+fn anthropic_base_url(model: &ModelConfig, credential: Option<&Credential>) -> String {
+    base_url(model, credential)
+        .trim_end_matches("/v1")
+        .to_string()
+}
+
 fn response_json(response: reqwest::blocking::Response, operation: &str) -> Result<Value> {
+    let response = ensure_success(response, operation)?;
+    serde_json::from_str(
+        &response
+            .text()
+            .context("failed to read provider response")?,
+    )
+    .context("provider response was not valid JSON")
+}
+
+fn ensure_success(
+    response: reqwest::blocking::Response,
+    operation: &str,
+) -> Result<reqwest::blocking::Response> {
     let status = response.status();
-    let body = response
-        .text()
-        .context("failed to read provider response")?;
-    if !status.is_success() {
-        let truncated = body.chars().take(600).collect::<String>();
-        return Err(anyhow!(
-            "{operation} provider returned HTTP {status}: {truncated}"
-        ));
+    if status.is_success() {
+        return Ok(response);
     }
-    serde_json::from_str(&body).context("provider response was not valid JSON")
+    let body = response.text().unwrap_or_default();
+    let truncated = body.chars().take(600).collect::<String>();
+    Err(anyhow!(
+        "{operation} provider returned HTTP {status}: {truncated}"
+    ))
+}
+
+fn unsupported(operation: &str, model: &ModelConfig) -> anyhow::Error {
+    let note = model
+        .provider
+        .implementation_note()
+        .map(|note| format!(" {note}"))
+        .unwrap_or_default();
+    anyhow!(
+        "{} is not implemented for {} models yet.{}",
+        operation,
+        model.provider.label(),
+        note
+    )
+}
+
+fn mime_for_audio_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_lowercase()
+        .as_str()
+    {
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/opus",
+        "webm" => "audio/webm",
+        _ => "application/octet-stream",
+    }
 }
 
 pub fn strip_thinking(content: &str) -> String {
@@ -337,5 +931,37 @@ mod tests {
     #[test]
     fn strips_thinking_blocks() {
         assert_eq!(strip_thinking("<think>hidden</think>answer"), "answer");
+    }
+
+    #[test]
+    fn parses_openai_stream_delta() {
+        let data = r#"{"choices":[{"delta":{"content":"hello"}}]}"#;
+        assert_eq!(parse_openai_stream_data(data), Some("hello".to_string()));
+    }
+
+    #[test]
+    fn parses_anthropic_stream_delta() {
+        let data = r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}"#;
+        assert_eq!(parse_anthropic_stream_data(data), Some("hello".to_string()));
+    }
+
+    #[test]
+    fn parses_cohere_stream_delta() {
+        let data = r#"{"type":"content-delta","delta":{"message":{"content":{"text":"hello"}}}}"#;
+        assert_eq!(parse_cohere_stream_data(data), Some("hello".to_string()));
+    }
+
+    #[test]
+    fn provider_defaults_cover_major_openai_compatible_services() {
+        assert!(
+            ProviderKind::OpenRouter
+                .default_base_url()
+                .contains("openrouter")
+        );
+        assert!(ProviderKind::Groq.default_base_url().contains("groq"));
+        assert!(ProviderKind::Ollama.supports_chat());
+        assert!(ProviderKind::Cohere.supports_chat());
+        assert!(ProviderKind::Cohere.supports_embeddings());
+        assert!(!ProviderKind::Voyage.supports_chat());
     }
 }
