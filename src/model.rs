@@ -357,6 +357,7 @@ impl ProviderKind {
                 | Self::Zai
                 | Self::Ppq
                 | Self::Azure
+                | Self::Vertex
         )
     }
 
@@ -423,7 +424,7 @@ impl ProviderKind {
                 "Azure OpenAI uses deployment endpoints. Set the credential base URL to https://<resource>.openai.azure.com (optionally including /openai/deployments/<deployment> and ?api-version=...) and use the deployment name as the model identifier.",
             ),
             Self::Vertex => Some(
-                "Vertex AI requires Google service-account OAuth; use Gemini's OpenAI-compatible endpoint until the dedicated Vertex adapter lands.",
+                "Vertex AI uses service-account OAuth. Paste the full service-account JSON key into the credential API-key field, use publisher model names such as google/gemini-2.5-flash or google/text-embedding-005, and optionally set the base URL to a location (default us-central1).",
             ),
             Self::Voyage => Some("Voyage is embeddings-only."),
             Self::MiniMax => Some(
@@ -540,6 +541,12 @@ pub struct Settings {
     pub chunk_size: usize,
     pub chunk_overlap: usize,
     pub context_token_budget: usize,
+    #[serde(default = "default_auto_embed")]
+    pub auto_embed: bool,
+}
+
+fn default_auto_embed() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -554,6 +561,7 @@ impl Default for Settings {
             chunk_size: 1600,
             chunk_overlap: 240,
             context_token_budget: 24_000,
+            auto_embed: true,
         }
     }
 }

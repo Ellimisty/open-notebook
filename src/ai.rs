@@ -1,15 +1,20 @@
 use crate::model::{Credential, ModelConfig, ModelType, ProviderKind};
 use anyhow::{Context, Result, anyhow};
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use keyring::Entry;
 use reqwest::blocking::{Client, multipart};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const KEYRING_SERVICE: &str = "open-notebook-rust";
 const AZURE_OPENAI_API_VERSION: &str = "2024-10-21";
+const VERTEX_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+const VERTEX_DEFAULT_LOCATION: &str = "us-central1";
 
 pub fn store_api_key(credential_id: &str, api_key: &str) -> Result<()> {
     Entry::new(KEYRING_SERVICE, credential_id)
@@ -828,12 +833,19 @@ fn authorized(
     if let Some(key) = credential_key(model, credential)? {
         if model.provider == ProviderKind::Azure {
             Ok(request.header("api-key", key))
+        } else if model.provider == ProviderKind::Vertex {
+            let token = vertex_access_token(&key)?;
+            Ok(request.bearer_auth(token))
         } else {
             Ok(request.bearer_auth(key))
         }
     } else if model.provider == ProviderKind::Azure {
         Err(anyhow!(
             "Azure OpenAI requires a credential with an API key in the Rust port"
+        ))
+    } else if model.provider == ProviderKind::Vertex {
+        Err(anyhow!(
+            "Vertex AI requires a credential whose API key field holds the service-account JSON key"
         ))
     } else {
         Ok(request)
@@ -847,9 +859,149 @@ fn openai_operation_url(
 ) -> Result<String> {
     if model.provider == ProviderKind::Azure {
         azure_openai_url(model, credential, operation)
+    } else if model.provider == ProviderKind::Vertex {
+        vertex_openai_url(model, credential, operation)
     } else {
         Ok(format!("{}/{operation}", base_url(model, credential)))
     }
+}
+
+struct VertexServiceAccount {
+    client_email: String,
+    private_key: String,
+    token_uri: String,
+    project_id: String,
+}
+
+fn parse_vertex_service_account(key_json: &str) -> Result<VertexServiceAccount> {
+    let value: Value = serde_json::from_str(key_json.trim()).context(
+        "Vertex credential must contain the service-account JSON key downloaded from Google Cloud",
+    )?;
+    let read = |field: &str| {
+        value
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("Vertex service-account JSON is missing '{field}'"))
+    };
+    Ok(VertexServiceAccount {
+        client_email: read("client_email")?,
+        private_key: read("private_key")?,
+        token_uri: read("token_uri")
+            .unwrap_or_else(|_| "https://oauth2.googleapis.com/token".to_string()),
+        project_id: read("project_id")?,
+    })
+}
+
+fn vertex_token_cache() -> &'static Mutex<HashMap<String, (String, u64)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (String, u64)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn vertex_access_token(service_account_json: &str) -> Result<String> {
+    let account = parse_vertex_service_account(service_account_json)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock is before the Unix epoch")?
+        .as_secs();
+    if let Ok(cache) = vertex_token_cache().lock()
+        && let Some((token, expiry)) = cache.get(&account.client_email)
+        && *expiry > now + 60
+    {
+        return Ok(token.clone());
+    }
+    let claims = json!({
+        "iss": account.client_email,
+        "scope": VERTEX_SCOPE,
+        "aud": account.token_uri,
+        "iat": now,
+        "exp": now + 3600,
+    });
+    let key = EncodingKey::from_rsa_pem(account.private_key.as_bytes())
+        .context("Vertex service-account private_key is not a valid RSA PEM key")?;
+    let assertion = encode(&Header::new(Algorithm::RS256), &claims, &key)
+        .context("failed to sign the Vertex service-account JWT")?;
+    let response = http_client()?
+        .post(&account.token_uri)
+        .form(&[
+            ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+            ("assertion", assertion.as_str()),
+        ])
+        .send()
+        .context("Vertex OAuth token exchange failed")?;
+    let value = response_json(response, "Vertex OAuth token exchange")?;
+    let token = value
+        .get("access_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Vertex token response did not contain access_token"))?
+        .to_string();
+    let expires_in = value
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .unwrap_or(3600);
+    if let Ok(mut cache) = vertex_token_cache().lock() {
+        cache.insert(
+            account.client_email,
+            (token.clone(), now + expires_in.saturating_sub(120)),
+        );
+    }
+    Ok(token)
+}
+
+fn vertex_location(credential: Option<&Credential>) -> Result<String> {
+    let configured = credential
+        .map(|credential| credential.base_url.trim())
+        .filter(|value| !value.is_empty());
+    let Some(configured) = configured else {
+        return Ok(VERTEX_DEFAULT_LOCATION.to_string());
+    };
+    if configured.contains("://") {
+        let url = reqwest::Url::parse(configured)
+            .with_context(|| format!("invalid Vertex base URL '{configured}'"))?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| anyhow!("Vertex base URL does not contain a host"))?;
+        let location = host
+            .strip_suffix("-aiplatform.googleapis.com")
+            .ok_or_else(|| {
+                anyhow!(
+                    "Vertex base URL host must be <location>-aiplatform.googleapis.com, got '{host}'"
+                )
+            })?;
+        if location.is_empty() {
+            return Err(anyhow!("Vertex base URL does not include a location"));
+        }
+        Ok(location.to_string())
+    } else if configured
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        Ok(configured.to_string())
+    } else {
+        Err(anyhow!(
+            "Vertex base URL must be a location such as us-central1 or a full https://<location>-aiplatform.googleapis.com URL"
+        ))
+    }
+}
+
+fn vertex_openai_url(
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    operation: &str,
+) -> Result<String> {
+    let key = credential_key(model, credential)?.ok_or_else(|| {
+        anyhow!(
+            "Vertex AI requires a credential whose API key field holds the service-account JSON key"
+        )
+    })?;
+    let account = parse_vertex_service_account(&key)?;
+    let location = vertex_location(credential)?;
+    Ok(format!(
+        "https://{location}-aiplatform.googleapis.com/v1beta1/projects/{}/locations/{location}/endpoints/openapi/{operation}",
+        encode_path_segment(&account.project_id),
+    ))
 }
 
 fn azure_openai_url(
@@ -1088,6 +1240,49 @@ mod tests {
             url,
             "https://example.openai.azure.com/openai/deployments/embedding-deployment/embeddings?api-version=2025-01-01-preview"
         );
+    }
+
+    #[test]
+    fn vertex_service_account_parsing_reads_required_fields() {
+        let account = parse_vertex_service_account(
+            r#"{
+                "client_email": "bot@example.iam.gserviceaccount.com",
+                "private_key": "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\n",
+                "project_id": "example-project"
+            }"#,
+        )
+        .expect("service account should parse");
+        assert_eq!(account.client_email, "bot@example.iam.gserviceaccount.com");
+        assert_eq!(account.project_id, "example-project");
+        assert_eq!(account.token_uri, "https://oauth2.googleapis.com/token");
+        assert!(parse_vertex_service_account("{\"client_email\":\"x\"}").is_err());
+        assert!(parse_vertex_service_account("not json").is_err());
+    }
+
+    #[test]
+    fn vertex_location_accepts_bare_region_or_full_host() {
+        assert_eq!(vertex_location(None).expect("default"), "us-central1");
+        let bare = Credential::new(
+            "Vertex".to_string(),
+            ProviderKind::Vertex,
+            "europe-west4".to_string(),
+            true,
+        );
+        assert_eq!(vertex_location(Some(&bare)).expect("bare"), "europe-west4");
+        let full = Credential::new(
+            "Vertex".to_string(),
+            ProviderKind::Vertex,
+            "https://asia-east1-aiplatform.googleapis.com".to_string(),
+            true,
+        );
+        assert_eq!(vertex_location(Some(&full)).expect("full"), "asia-east1");
+        let invalid = Credential::new(
+            "Vertex".to_string(),
+            ProviderKind::Vertex,
+            "https://example.com".to_string(),
+            true,
+        );
+        assert!(vertex_location(Some(&invalid)).is_err());
     }
 
     #[test]

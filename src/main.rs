@@ -5,6 +5,7 @@ mod import;
 mod legacy;
 mod legacy_chat;
 mod model;
+mod podcast;
 mod search;
 mod store;
 

@@ -73,6 +73,13 @@ enum BackgroundEvent {
     },
 }
 
+#[derive(Debug, Clone)]
+enum AutoEmbedItem {
+    Source(Id),
+    Note(Id),
+    Insight(Id),
+}
+
 #[derive(Debug)]
 enum EmbeddingUpdate {
     Source {
@@ -201,7 +208,7 @@ impl OpenNotebookApp {
         }
     }
 
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self, ctx: &Context) {
         while let Ok(event) = self.event_rx.try_recv() {
             let is_delta = matches!(event, BackgroundEvent::ChatDelta { .. });
             if !is_delta {
@@ -263,8 +270,10 @@ impl OpenNotebookApp {
                             notebook_id,
                         );
                         self.selected_source = Some(source.id.clone());
+                        let source_id = source.id.clone();
                         self.store.data.sources.insert(source.id.clone(), source);
                         self.save("URL imported");
+                        self.auto_embed_item(ctx, AutoEmbedItem::Source(source_id));
                     }
                     Err(error) => self.status = format!("URL import failed: {error}"),
                 },
@@ -289,8 +298,10 @@ impl OpenNotebookApp {
                             notebook_id,
                         );
                         self.selected_source = Some(source.id.clone());
+                        let source_id = source.id.clone();
                         self.store.data.sources.insert(source.id.clone(), source);
                         self.save("Audio transcribed and imported");
+                        self.auto_embed_item(ctx, AutoEmbedItem::Source(source_id));
                     }
                     Err(error) => self.status = format!("Audio transcription failed: {error}"),
                 },
@@ -308,11 +319,13 @@ impl OpenNotebookApp {
                             .map(|transformation| transformation.title.clone())
                             .unwrap_or_else(|| "Insight".to_string());
                         let insight = SourceInsight::new(source_id, title, content);
+                        let insight_id = insight.id.clone();
                         self.store
                             .data
                             .source_insights
                             .insert(insight.id.clone(), insight);
                         self.save("Transformation completed");
+                        self.auto_embed_item(ctx, AutoEmbedItem::Insight(insight_id));
                     }
                     Err(error) => self.status = format!("Transformation failed: {error}"),
                 },
@@ -638,10 +651,12 @@ impl OpenNotebookApp {
                             Some(notebook_id.clone()),
                         );
                         self.selected_source = Some(source.id.clone());
+                        let source_id = source.id.clone();
                         self.store.data.sources.insert(source.id.clone(), source);
                         self.source_title.clear();
                         self.source_text.clear();
                         self.save("Source added");
+                        self.auto_embed_item(ui.ctx(), AutoEmbedItem::Source(source_id));
                     }
                     if ui.button("Choose file").clicked()
                         && let Some(path) = rfd::FileDialog::new()
@@ -692,9 +707,14 @@ impl OpenNotebookApp {
                                         Some(notebook_id.clone()),
                                     );
                                     self.selected_source = Some(source.id.clone());
+                                    let source_id = source.id.clone();
                                     self.store.data.sources.insert(source.id.clone(), source);
                                     self.source_file_path.clear();
                                     self.save("File imported");
+                                    self.auto_embed_item(
+                                        ui.ctx(),
+                                        AutoEmbedItem::Source(source_id),
+                                    );
                                 }
                                 Err(error) => {
                                     self.status = format!("File import failed: {error:#}")
@@ -781,8 +801,13 @@ impl OpenNotebookApp {
                                             Some(notebook_id.clone()),
                                         );
                                         self.selected_note = Some(note.id.clone());
+                                        let note_id = note.id.clone();
                                         self.store.data.notes.insert(note.id.clone(), note);
                                         self.save("Insight saved as note");
+                                        self.auto_embed_item(
+                                            ui.ctx(),
+                                            AutoEmbedItem::Note(note_id),
+                                        );
                                     }
                                 });
                         }
@@ -815,12 +840,13 @@ impl OpenNotebookApp {
                 } else {
                     self.note_title.trim().to_string()
                 };
-                if let Some(editing_id) = self.selected_note.clone() {
+                let embed_note_id = if let Some(editing_id) = self.selected_note.clone() {
                     if let Some(note) = self.store.data.notes.get_mut(&editing_id) {
                         note.title = title;
                         note.content = self.note_content.trim().to_string();
                         note.updated_at = now();
                     }
+                    Some(editing_id)
                 } else {
                     let note = Note::new(
                         title,
@@ -829,12 +855,17 @@ impl OpenNotebookApp {
                         Some(notebook_id.clone()),
                     );
                     self.selected_note = Some(note.id.clone());
+                    let note_id = note.id.clone();
                     self.store.data.notes.insert(note.id.clone(), note);
-                }
+                    Some(note_id)
+                };
                 self.note_title.clear();
                 self.note_content.clear();
                 self.selected_note = None;
                 self.save("Note saved");
+                if let Some(note_id) = embed_note_id {
+                    self.auto_embed_item(ui.ctx(), AutoEmbedItem::Note(note_id));
+                }
             }
             if ui.button("Clear editor").clicked() {
                 self.selected_note = None;
@@ -984,8 +1015,10 @@ impl OpenNotebookApp {
                             NoteType::Ai,
                             Some(notebook_id),
                         );
+                        let note_id = note.id.clone();
                         self.store.data.notes.insert(note.id.clone(), note);
                         self.save("Answer saved as note");
+                        self.auto_embed_item(ui.ctx(), AutoEmbedItem::Note(note_id));
                     } else {
                         self.status = "Select a notebook before saving the answer".to_string();
                     }
@@ -1871,6 +1904,17 @@ impl OpenNotebookApp {
             self.store.data.settings.context_token_budget = context_budget as usize;
             self.save("Settings updated");
         }
+        let mut auto_embed = self.store.data.settings.auto_embed;
+        if ui
+            .checkbox(
+                &mut auto_embed,
+                "Automatically embed new sources, notes, and insights in the background",
+            )
+            .changed()
+        {
+            self.store.data.settings.auto_embed = auto_embed;
+            self.save("Settings updated");
+        }
         ui.separator();
         ui.heading("Default models");
         self.model_default_picker(ui, "Chat", ModelType::Chat);
@@ -1988,8 +2032,8 @@ impl OpenNotebookApp {
         ui.label("Export/import copies content and settings, but not API keys: those remain in each machine's operating-system keyring.");
         ui.separator();
         ui.heading("Migration status");
-        ui.label("Implemented now: notebooks, sources, notes, insights, transformations, streaming chat with citations, model/credential configuration, notebook-scoped lexical and vector search, PDF/DOCX/EPUB/text/URL/audio ingestion, Azure OpenAI deployments, speaker/episode profiles, podcast scripts/audio, per-chat model overrides, insight-to-note actions, legacy SurrealDB dump import, and SQLite chat checkpoint import.");
-        ui.label("Not yet implemented: Vertex authentication and specialized provider features, upstream background job queue semantics, i18n, and the original Next.js UI information architecture.");
+        ui.label("Implemented now: notebooks, sources, notes, insights, transformations, streaming chat with citations, model/credential configuration, notebook-scoped lexical and vector search, PDF/DOCX/EPUB/text/URL/audio ingestion, Azure OpenAI deployments, Vertex AI service-account OAuth, speaker/episode profiles, multi-speaker podcast scripts/audio, per-chat model overrides, insight-to-note actions, automatic background embedding, legacy SurrealDB dump import, and SQLite chat checkpoint import.");
+        ui.label("Not yet implemented: specialized provider-specific features, exact upstream background job queue semantics, i18n, and the original Next.js UI information architecture.");
     }
 
     fn model_default_picker(&mut self, ui: &mut egui::Ui, label: &str, model_type: ModelType) {
@@ -2228,6 +2272,78 @@ impl OpenNotebookApp {
         });
     }
 
+    /// Embed a single source, note, or insight in the background when
+    /// auto-embed is enabled and a default embedding model is configured.
+    /// Silently does nothing otherwise, mirroring upstream's fire-and-forget
+    /// vectorization.
+    fn auto_embed_item(&mut self, ctx: &Context, item: AutoEmbedItem) {
+        if !self.store.data.settings.auto_embed {
+            return;
+        }
+        let Some((model, credential)) = self.selected_model(ModelType::Embedding) else {
+            return;
+        };
+        let chunk_size = self.store.data.settings.chunk_size;
+        let overlap = self.store.data.settings.chunk_overlap;
+        let prepared = match &item {
+            AutoEmbedItem::Source(id) => self.store.data.sources.get(id).map(|source| {
+                (
+                    source.id.clone(),
+                    chunk_text(&source.full_text, chunk_size, overlap),
+                )
+            }),
+            AutoEmbedItem::Note(id) => self
+                .store
+                .data
+                .notes
+                .get(id)
+                .map(|note| (note.id.clone(), vec![note.content.clone()])),
+            AutoEmbedItem::Insight(id) => self
+                .store
+                .data
+                .source_insights
+                .get(id)
+                .map(|insight| (insight.id.clone(), vec![insight.content.clone()])),
+        };
+        let Some((item_id, texts)) = prepared else {
+            return;
+        };
+        if texts.iter().all(|text| text.trim().is_empty()) {
+            return;
+        }
+        self.spawn_with_context(ctx, "embedding new item", move |tx| {
+            let result = (|| {
+                let mut embeddings = Vec::new();
+                for text in &texts {
+                    embeddings.push(
+                        ai::embedding(&model, credential.as_ref(), text)
+                            .map_err(|error| format!("{error:#}"))?,
+                    );
+                }
+                Ok(match item {
+                    AutoEmbedItem::Source(_) => vec![EmbeddingUpdate::Source {
+                        id: item_id,
+                        chunks: texts
+                            .into_iter()
+                            .zip(embeddings)
+                            .enumerate()
+                            .map(|(order, (content, embedding))| (order, content, embedding))
+                            .collect(),
+                    }],
+                    AutoEmbedItem::Note(_) => vec![EmbeddingUpdate::Note {
+                        id: item_id,
+                        embedding: embeddings.into_iter().next().unwrap_or_default(),
+                    }],
+                    AutoEmbedItem::Insight(_) => vec![EmbeddingUpdate::Insight {
+                        id: item_id,
+                        embedding: embeddings.into_iter().next().unwrap_or_default(),
+                    }],
+                })
+            })();
+            let _ = tx.send(BackgroundEvent::VectorIndex { result });
+        });
+    }
+
     fn start_vector_index(&mut self, ctx: &Context) {
         let Some(notebook_id) = self.selected_notebook.clone() else {
             return;
@@ -2374,11 +2490,49 @@ impl OpenNotebookApp {
             .selected_episode_profile
             .clone()
             .or_else(|| self.store.data.episode_profiles.keys().next().cloned());
-        let profile_prompt = profile_id
+        let profile = profile_id
             .as_ref()
-            .and_then(|id| self.store.data.episode_profiles.get(id))
+            .and_then(|id| self.store.data.episode_profiles.get(id));
+        let profile_prompt = profile
             .map(|profile| profile.prompt.clone())
             .unwrap_or_else(|| "Create a concise two-speaker podcast script.".to_string());
+        let speakers: Vec<SpeakerProfile> = profile
+            .map(|profile| {
+                profile
+                    .speaker_profile_ids
+                    .iter()
+                    .filter_map(|id| self.store.data.speaker_profiles.get(id).cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let speakers = if speakers.is_empty() {
+            self.store.data.speaker_profiles.values().cloned().collect()
+        } else {
+            speakers
+        };
+        let speaker_block = if speakers.is_empty() {
+            String::new()
+        } else {
+            let descriptions = speakers
+                .iter()
+                .map(|speaker| {
+                    format!(
+                        "- {}: {}",
+                        speaker.name,
+                        if speaker.personality.trim().is_empty() {
+                            "a podcast speaker"
+                        } else {
+                            speaker.personality.trim()
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "The podcast features exactly these speakers:\n{descriptions}\n\nBegin every line of dialogue with the exact speaker name followed by a colon, for example \"{}: ...\". Never invent additional speakers.\n\n",
+                speakers[0].name
+            )
+        };
         let mut episode = PodcastEpisode::new(notebook_id.clone(), profile_id, title);
         episode.status = EpisodeStatus::Draft;
         let episode_id = episode.id.clone();
@@ -2394,7 +2548,7 @@ impl OpenNotebookApp {
         );
         let messages = vec![
             ("system".to_string(), "You write accurate, engaging podcast scripts grounded only in the supplied research context.".to_string()),
-            ("user".to_string(), format!("{profile_prompt}\n\nResearch context:\n{}", truncate_chars(&context, self.store.data.settings.context_token_budget))),
+            ("user".to_string(), format!("{profile_prompt}\n\n{speaker_block}Research context:\n{}", truncate_chars(&context, self.store.data.settings.context_token_budget))),
         ];
         self.save("Podcast episode queued");
         self.spawn_with_context(ctx, "generating podcast script", move |tx| {
@@ -2416,22 +2570,36 @@ impl OpenNotebookApp {
             self.status = "Configure a default text-to-speech model first".to_string();
             return;
         };
-        let voice = episode
+        let profile = episode
             .episode_profile_id
             .as_ref()
-            .and_then(|profile_id| self.store.data.episode_profiles.get(profile_id))
-            .and_then(|profile| profile.speaker_profile_ids.first())
-            .and_then(|speaker_id| self.store.data.speaker_profiles.get(speaker_id))
-            .map(|speaker| speaker.voice.clone())
-            .or_else(|| {
-                self.store
-                    .data
-                    .speaker_profiles
-                    .values()
-                    .next()
-                    .map(|speaker| speaker.voice.clone())
+            .and_then(|profile_id| self.store.data.episode_profiles.get(profile_id));
+        let speakers: Vec<crate::model::SpeakerProfile> = profile
+            .map(|profile| {
+                profile
+                    .speaker_profile_ids
+                    .iter()
+                    .filter_map(|id| self.store.data.speaker_profiles.get(id).cloned())
+                    .collect()
             })
+            .unwrap_or_default();
+        let speakers = if speakers.is_empty() {
+            self.store.data.speaker_profiles.values().cloned().collect()
+        } else {
+            speakers
+        };
+        let speaker_names: Vec<String> = speakers
+            .iter()
+            .map(|speaker| speaker.name.clone())
+            .collect();
+        let default_voice = speakers
+            .first()
+            .map(|speaker| speaker.voice.clone())
             .unwrap_or_else(|| "alloy".to_string());
+        let turns = crate::podcast::merge_consecutive_turns(crate::podcast::parse_speaker_turns(
+            &episode.script,
+            &speaker_names,
+        ));
         let filename = format!("{}.mp3", sanitize_file_stem(&episode.title));
         let Some(output_path) = rfd::FileDialog::new()
             .set_file_name(filename)
@@ -2442,12 +2610,18 @@ impl OpenNotebookApp {
         };
         let output_string = output_path.display().to_string();
         self.spawn_with_context(ctx, "synthesizing podcast audio", move |tx| {
-            let result = ai::text_to_speech(&model, credential.as_ref(), &episode.script, &voice)
-                .map_err(|error| format!("{error:#}"))
-                .and_then(|audio| {
-                    std::fs::write(&output_path, audio)
-                        .map_err(|error| format!("failed to write audio: {error}"))
-                });
+            let result = crate::podcast::synthesize_multi_speaker(
+                &model,
+                credential.as_ref(),
+                &turns,
+                &speakers,
+                &default_voice,
+            )
+            .map_err(|error| format!("{error:#}"))
+            .and_then(|audio| {
+                std::fs::write(&output_path, audio)
+                    .map_err(|error| format!("failed to write audio: {error}"))
+            });
             let _ = tx.send(BackgroundEvent::PodcastAudio {
                 episode_id,
                 path: output_string,
@@ -2458,8 +2632,8 @@ impl OpenNotebookApp {
 }
 
 impl eframe::App for OpenNotebookApp {
-    fn logic(&mut self, _ctx: &Context, _frame: &mut eframe::Frame) {
-        self.drain_events();
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.drain_events(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
