@@ -1,0 +1,1989 @@
+use crate::ai;
+use crate::import::{chunk_text, extract_file, fetch_url, truncate_chars};
+use crate::model::{
+    ChatMessage, ChatSession, Credential, EpisodeProfile, EpisodeStatus, Id, ModelConfig,
+    ModelType, Note, NoteType, Notebook, PodcastEpisode, ProviderKind, Source, SourceInsight,
+    SpeakerProfile, Transformation, Workspace, now,
+};
+use crate::search::{SearchResult, lexical_search, vector_search};
+use crate::store::Store;
+use egui::{Color32, Context, RichText};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Notebook,
+    Search,
+    Chat,
+    Transformations,
+    Models,
+    Podcasts,
+    Settings,
+}
+
+enum BackgroundEvent {
+    Chat {
+        session_id: Id,
+        result: Result<String, String>,
+    },
+    UrlImport {
+        notebook_id: Option<Id>,
+        url: String,
+        result: Result<(String, String), String>,
+    },
+    Transformation {
+        source_id: Id,
+        transformation_id: Id,
+        result: Result<String, String>,
+    },
+    TestModel {
+        model_name: String,
+        result: Result<String, String>,
+    },
+    VectorIndex {
+        result: Result<Vec<EmbeddingUpdate>, String>,
+    },
+    VectorSearch {
+        result: Result<Vec<f32>, String>,
+    },
+    Ask {
+        result: Result<String, String>,
+    },
+    PodcastScript {
+        episode_id: Id,
+        result: Result<String, String>,
+    },
+}
+
+#[derive(Debug)]
+enum EmbeddingUpdate {
+    Source {
+        id: Id,
+        chunks: Vec<(usize, String, Vec<f32>)>,
+    },
+    Note {
+        id: Id,
+        embedding: Vec<f32>,
+    },
+    Insight {
+        id: Id,
+        embedding: Vec<f32>,
+    },
+}
+
+pub struct OpenNotebookApp {
+    store: Store,
+    tab: Tab,
+    status: String,
+    selected_notebook: Option<Id>,
+    selected_source: Option<Id>,
+    selected_note: Option<Id>,
+    selected_chat: Option<Id>,
+    selected_transformation: Option<Id>,
+    selected_episode_profile: Option<Id>,
+    new_notebook_name: String,
+    new_notebook_description: String,
+    source_title: String,
+    source_text: String,
+    source_url: String,
+    source_file_path: String,
+    note_title: String,
+    note_content: String,
+    search_query: String,
+    search_results: Vec<SearchResult>,
+    search_answer: String,
+    confirm_workspace_import: bool,
+    chat_input: String,
+    transformation_name: String,
+    transformation_title: String,
+    transformation_description: String,
+    transformation_prompt: String,
+    credential_name: String,
+    credential_provider: ProviderKind,
+    credential_base_url: String,
+    credential_api_key: String,
+    model_name: String,
+    model_identifier: String,
+    model_provider: ProviderKind,
+    model_type: ModelType,
+    model_credential_id: Option<Id>,
+    speaker_name: String,
+    speaker_voice: String,
+    speaker_personality: String,
+    episode_profile_name: String,
+    episode_profile_description: String,
+    episode_profile_prompt: String,
+    episode_title: String,
+    pending_jobs: VecDeque<String>,
+    event_tx: Sender<BackgroundEvent>,
+    event_rx: Receiver<BackgroundEvent>,
+}
+
+impl OpenNotebookApp {
+    pub fn new(store: Store) -> Self {
+        let (event_tx, event_rx) = channel();
+        let selected_notebook = store.data.notebooks.keys().next().cloned();
+        Self {
+            store,
+            tab: Tab::Notebook,
+            status: "Ready".to_string(),
+            selected_notebook,
+            selected_source: None,
+            selected_note: None,
+            selected_chat: None,
+            selected_transformation: None,
+            selected_episode_profile: None,
+            new_notebook_name: String::new(),
+            new_notebook_description: String::new(),
+            source_title: String::new(),
+            source_text: String::new(),
+            source_url: String::new(),
+            source_file_path: String::new(),
+            note_title: String::new(),
+            note_content: String::new(),
+            search_query: String::new(),
+            search_results: Vec::new(),
+            search_answer: String::new(),
+            confirm_workspace_import: false,
+            chat_input: String::new(),
+            transformation_name: String::new(),
+            transformation_title: String::new(),
+            transformation_description: String::new(),
+            transformation_prompt: String::new(),
+            credential_name: String::new(),
+            credential_provider: ProviderKind::OpenAi,
+            credential_base_url: String::new(),
+            credential_api_key: String::new(),
+            model_name: String::new(),
+            model_identifier: String::new(),
+            model_provider: ProviderKind::OpenAi,
+            model_type: ModelType::Chat,
+            model_credential_id: None,
+            speaker_name: String::new(),
+            speaker_voice: String::new(),
+            speaker_personality: String::new(),
+            episode_profile_name: String::new(),
+            episode_profile_description: String::new(),
+            episode_profile_prompt: String::new(),
+            episode_title: String::new(),
+            pending_jobs: VecDeque::new(),
+            event_tx,
+            event_rx,
+        }
+    }
+
+    fn save(&mut self, success_message: impl Into<String>) {
+        match self.store.save() {
+            Ok(()) => self.status = success_message.into(),
+            Err(error) => self.status = format!("Failed to save workspace: {error:#}"),
+        }
+    }
+
+    fn drain_events(&mut self) {
+        while let Ok(event) = self.event_rx.try_recv() {
+            self.pending_jobs.pop_front();
+            match event {
+                BackgroundEvent::Chat { session_id, result } => match result {
+                    Ok(content) => {
+                        if let Some(session) = self.store.data.chat_sessions.get_mut(&session_id) {
+                            session
+                                .messages
+                                .push(ChatMessage::new("assistant", content));
+                            session.updated_at = now();
+                        }
+                        self.save("Chat response received");
+                    }
+                    Err(error) => self.status = format!("Chat failed: {error}"),
+                },
+                BackgroundEvent::UrlImport {
+                    notebook_id,
+                    url,
+                    result,
+                } => match result {
+                    Ok((title, text)) => {
+                        let source = Source::new(
+                            title,
+                            text,
+                            Some(crate::model::Asset {
+                                kind: crate::model::AssetKind::Url,
+                                uri: url,
+                            }),
+                            notebook_id,
+                        );
+                        self.selected_source = Some(source.id.clone());
+                        self.store.data.sources.insert(source.id.clone(), source);
+                        self.save("URL imported");
+                    }
+                    Err(error) => self.status = format!("URL import failed: {error}"),
+                },
+                BackgroundEvent::Transformation {
+                    source_id,
+                    transformation_id,
+                    result,
+                } => match result {
+                    Ok(content) => {
+                        let title = self
+                            .store
+                            .data
+                            .transformations
+                            .get(&transformation_id)
+                            .map(|transformation| transformation.title.clone())
+                            .unwrap_or_else(|| "Insight".to_string());
+                        let insight = SourceInsight::new(source_id, title, content);
+                        self.store
+                            .data
+                            .source_insights
+                            .insert(insight.id.clone(), insight);
+                        self.save("Transformation completed");
+                    }
+                    Err(error) => self.status = format!("Transformation failed: {error}"),
+                },
+                BackgroundEvent::TestModel { model_name, result } => match result {
+                    Ok(message) => self.status = format!("{model_name}: {message}"),
+                    Err(error) => self.status = format!("{model_name} failed: {error}"),
+                },
+                BackgroundEvent::VectorIndex { result } => match result {
+                    Ok(updates) => {
+                        let count = updates.len();
+                        for update in updates {
+                            match update {
+                                EmbeddingUpdate::Source { id, chunks } => {
+                                    if let Some(source) = self.store.data.sources.get_mut(&id) {
+                                        source.chunks = chunks
+                                            .into_iter()
+                                            .map(|(order, content, embedding)| {
+                                                crate::model::EmbeddingChunk {
+                                                    order,
+                                                    content,
+                                                    embedding,
+                                                }
+                                            })
+                                            .collect();
+                                        source.updated_at = now();
+                                    }
+                                }
+                                EmbeddingUpdate::Note { id, embedding } => {
+                                    if let Some(note) = self.store.data.notes.get_mut(&id) {
+                                        note.embedding = embedding;
+                                        note.updated_at = now();
+                                    }
+                                }
+                                EmbeddingUpdate::Insight { id, embedding } => {
+                                    if let Some(insight) =
+                                        self.store.data.source_insights.get_mut(&id)
+                                    {
+                                        insight.embedding = embedding;
+                                        insight.updated_at = now();
+                                    }
+                                }
+                            }
+                        }
+                        self.save(format!("Indexed {count} items"));
+                    }
+                    Err(error) => self.status = format!("Embedding index failed: {error}"),
+                },
+                BackgroundEvent::VectorSearch { result } => match result {
+                    Ok(embedding) => {
+                        self.search_results = vector_search(&self.store.data, &embedding, 30);
+                        self.status = format!(
+                            "Vector search returned {} results",
+                            self.search_results.len()
+                        );
+                    }
+                    Err(error) => self.status = format!("Vector search failed: {error}"),
+                },
+                BackgroundEvent::Ask { result } => match result {
+                    Ok(answer) => {
+                        self.search_answer = answer;
+                        self.status = "Answer generated".to_string();
+                    }
+                    Err(error) => self.status = format!("Ask failed: {error}"),
+                },
+                BackgroundEvent::PodcastScript { episode_id, result } => {
+                    if let Some(episode) = self.store.data.podcast_episodes.get_mut(&episode_id) {
+                        match result {
+                            Ok(script) => {
+                                episode.script = script;
+                                episode.status = EpisodeStatus::ScriptReady;
+                                episode.updated_at = now();
+                                self.save("Podcast script generated");
+                            }
+                            Err(error) => {
+                                episode.status = EpisodeStatus::Failed(error.clone());
+                                episode.updated_at = now();
+                                self.status = format!("Podcast generation failed: {error}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn spawn_with_context(
+        &mut self,
+        ctx: &Context,
+        label: impl Into<String>,
+        job: impl FnOnce(Sender<BackgroundEvent>) + Send + 'static,
+    ) {
+        self.pending_jobs.push_back(label.into());
+        let tx = self.event_tx.clone();
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            job(tx);
+            repaint.request_repaint();
+        });
+    }
+
+    fn selected_model(&self, model_type: ModelType) -> Option<(ModelConfig, Option<Credential>)> {
+        let settings = &self.store.data.settings;
+        let id = match model_type {
+            ModelType::Chat => settings.default_chat_model.as_ref(),
+            ModelType::Transformation => settings
+                .default_transformation_model
+                .as_ref()
+                .or(settings.default_chat_model.as_ref()),
+            ModelType::Embedding => settings.default_embedding_model.as_ref(),
+            ModelType::TextToSpeech => None,
+            ModelType::SpeechToText => None,
+        }?;
+        let model = self.store.data.models.get(id)?.clone();
+        let credential = model
+            .credential_id
+            .as_ref()
+            .and_then(|credential_id| self.store.data.credentials.get(credential_id))
+            .cloned();
+        Some((model, credential))
+    }
+
+    fn render_top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Open Notebook Rust");
+            ui.separator();
+            for (tab, label) in [
+                (Tab::Notebook, "Notebook"),
+                (Tab::Search, "Search"),
+                (Tab::Chat, "Chat"),
+                (Tab::Transformations, "Transformations"),
+                (Tab::Models, "Models"),
+                (Tab::Podcasts, "Podcasts"),
+                (Tab::Settings, "Settings"),
+            ] {
+                if ui.selectable_label(self.tab == tab, label).clicked() {
+                    self.tab = tab;
+                }
+            }
+            ui.separator();
+            if self.pending_jobs.is_empty() {
+                ui.colored_label(Color32::from_rgb(80, 160, 90), &self.status);
+            } else {
+                ui.colored_label(
+                    Color32::from_rgb(220, 170, 60),
+                    format!("{} running — {}", self.pending_jobs.len(), self.status),
+                );
+            }
+        });
+    }
+
+    fn render_notebook_sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Notebooks");
+        ui.label("Name");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.new_notebook_name).hint_text("Research notebook"),
+        );
+        ui.label("Description");
+        ui.add(egui::TextEdit::multiline(&mut self.new_notebook_description).desired_rows(2));
+        if ui.button("Create notebook").clicked() && !self.new_notebook_name.trim().is_empty() {
+            let notebook = Notebook::new(
+                self.new_notebook_name.trim().to_string(),
+                self.new_notebook_description.trim().to_string(),
+            );
+            self.selected_notebook = Some(notebook.id.clone());
+            self.store
+                .data
+                .notebooks
+                .insert(notebook.id.clone(), notebook);
+            self.new_notebook_name.clear();
+            self.new_notebook_description.clear();
+            self.save("Notebook created");
+        }
+        ui.separator();
+        let notebook_ids = self
+            .store
+            .data
+            .notebooks
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for id in notebook_ids {
+                let Some(notebook) = self.store.data.notebooks.get(&id).cloned() else {
+                    continue;
+                };
+                ui.horizontal(|ui| {
+                    let label = if notebook.archived {
+                        format!("{} (archived)", notebook.name)
+                    } else {
+                        notebook.name.clone()
+                    };
+                    if ui
+                        .selectable_label(self.selected_notebook.as_ref() == Some(&id), label)
+                        .clicked()
+                    {
+                        self.selected_notebook = Some(id.clone());
+                        if let Some(notebook) = self.store.data.notebooks.get_mut(&id) {
+                            notebook.last_viewed_at = Some(now());
+                        }
+                    }
+                    if ui
+                        .small_button(if notebook.archived {
+                            "unarchive"
+                        } else {
+                            "archive"
+                        })
+                        .clicked()
+                    {
+                        if let Some(notebook) = self.store.data.notebooks.get_mut(&id) {
+                            notebook.archived = !notebook.archived;
+                            notebook.updated_at = now();
+                        }
+                        self.save("Notebook updated");
+                    }
+                });
+            }
+        });
+    }
+
+    fn render_notebook_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(notebook_id) = self.selected_notebook.clone() else {
+            ui.heading("Create or select a notebook");
+            ui.label("The notebook is the workspace that groups sources, notes, chats and generated episodes.");
+            return;
+        };
+        let Some(notebook) = self.store.data.notebooks.get(&notebook_id).cloned() else {
+            self.selected_notebook = None;
+            return;
+        };
+
+        ui.heading(&notebook.name);
+        if !notebook.description.is_empty() {
+            ui.label(&notebook.description);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Index notebook embeddings").clicked() {
+                self.start_vector_index(ui.ctx());
+            }
+            ui.label(format!("Data file: {}", self.store.path().display()));
+        });
+        ui.separator();
+
+        egui::CollapsingHeader::new("Add source")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Title");
+                    ui.add(egui::TextEdit::singleline(&mut self.source_title).desired_width(260.0));
+                });
+                ui.label("Paste text or Markdown");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.source_text)
+                        .desired_rows(5)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Add pasted text").clicked() && !self.source_text.trim().is_empty()
+                    {
+                        let title = if self.source_title.trim().is_empty() {
+                            "Pasted text".to_string()
+                        } else {
+                            self.source_title.trim().to_string()
+                        };
+                        let source = Source::new(
+                            title,
+                            self.source_text.trim().to_string(),
+                            Some(crate::model::Asset {
+                                kind: crate::model::AssetKind::Text,
+                                uri: "pasted".to_string(),
+                            }),
+                            Some(notebook_id.clone()),
+                        );
+                        self.selected_source = Some(source.id.clone());
+                        self.store.data.sources.insert(source.id.clone(), source);
+                        self.source_title.clear();
+                        self.source_text.clear();
+                        self.save("Source added");
+                    }
+                    if ui.button("Choose file").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter(
+                                "Documents",
+                                &["txt", "md", "markdown", "pdf", "html", "htm", "csv", "json"],
+                            )
+                            .pick_file()
+                    {
+                        self.source_file_path = path.display().to_string();
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.source_file_path)
+                            .hint_text("file path")
+                            .desired_width(280.0),
+                    );
+                    if ui.button("Import file").clicked()
+                        && !self.source_file_path.trim().is_empty()
+                    {
+                        match extract_file(&PathBuf::from(self.source_file_path.trim())) {
+                            Ok((title, text)) => {
+                                let source = Source::new(
+                                    title,
+                                    text,
+                                    Some(crate::model::Asset {
+                                        kind: crate::model::AssetKind::File,
+                                        uri: self.source_file_path.trim().to_string(),
+                                    }),
+                                    Some(notebook_id.clone()),
+                                );
+                                self.selected_source = Some(source.id.clone());
+                                self.store.data.sources.insert(source.id.clone(), source);
+                                self.source_file_path.clear();
+                                self.save("File imported");
+                            }
+                            Err(error) => self.status = format!("File import failed: {error:#}"),
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("URL");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.source_url)
+                            .hint_text("https://example.com/article")
+                            .desired_width(360.0),
+                    );
+                    if ui.button("Fetch URL").clicked() && !self.source_url.trim().is_empty() {
+                        let url = self.source_url.trim().to_string();
+                        self.start_url_import(ui.ctx(), Some(notebook_id.clone()), url);
+                        self.source_url.clear();
+                    }
+                });
+            });
+
+        ui.separator();
+        let sources = self
+            .store
+            .data
+            .sources
+            .values()
+            .filter(|source| source.notebook_ids.iter().any(|id| id == &notebook_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let notes = self
+            .store
+            .data
+            .notes
+            .values()
+            .filter(|note| note.notebook_id.as_ref() == Some(&notebook_id))
+            .cloned()
+            .collect::<Vec<_>>();
+
+        ui.heading(format!("Sources ({})", sources.len()));
+        for source in sources {
+            let is_selected = self.selected_source.as_ref() == Some(&source.id);
+            let title = format!("{} — {} chars", source.title, source.full_text.len());
+            egui::CollapsingHeader::new(title)
+                .id_salt(format!("source-{}", source.id))
+                .default_open(is_selected)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Select").clicked() {
+                            self.selected_source = Some(source.id.clone());
+                        }
+                        if ui.button("Remove from notebook").clicked() {
+                            if let Some(stored) = self.store.data.sources.get_mut(&source.id) {
+                                stored.notebook_ids.retain(|id| id != &notebook_id);
+                                stored.updated_at = now();
+                            }
+                            self.save("Source unlinked");
+                        }
+                        ui.label(format!("{} chunks", source.chunks.len()));
+                    });
+                    let insights = self
+                        .store
+                        .data
+                        .source_insights
+                        .values()
+                        .filter(|insight| insight.source_id == source.id)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if !insights.is_empty() {
+                        ui.label(RichText::new("Insights").strong());
+                        for insight in insights {
+                            egui::CollapsingHeader::new(&insight.insight_type)
+                                .id_salt(format!("insight-{}", insight.id))
+                                .show(ui, |ui| {
+                                    ui.label(&insight.content);
+                                });
+                        }
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt(format!("source-text-{}", source.id))
+                        .max_height(180.0)
+                        .show(ui, |ui| {
+                            ui.label(truncate_chars(&source.full_text, 12_000));
+                        });
+                });
+        }
+
+        ui.separator();
+        ui.heading(format!("Notes ({})", notes.len()));
+        ui.horizontal(|ui| {
+            ui.label("Title");
+            ui.add(egui::TextEdit::singleline(&mut self.note_title).desired_width(280.0));
+        });
+        ui.add(
+            egui::TextEdit::multiline(&mut self.note_content)
+                .hint_text("Write or paste a note")
+                .desired_rows(4)
+                .desired_width(f32::INFINITY),
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Save note").clicked() && !self.note_content.trim().is_empty() {
+                let title = if self.note_title.trim().is_empty() {
+                    "Untitled note".to_string()
+                } else {
+                    self.note_title.trim().to_string()
+                };
+                if let Some(editing_id) = self.selected_note.clone() {
+                    if let Some(note) = self.store.data.notes.get_mut(&editing_id) {
+                        note.title = title;
+                        note.content = self.note_content.trim().to_string();
+                        note.updated_at = now();
+                    }
+                } else {
+                    let note = Note::new(
+                        title,
+                        self.note_content.trim().to_string(),
+                        NoteType::Human,
+                        Some(notebook_id.clone()),
+                    );
+                    self.selected_note = Some(note.id.clone());
+                    self.store.data.notes.insert(note.id.clone(), note);
+                }
+                self.note_title.clear();
+                self.note_content.clear();
+                self.selected_note = None;
+                self.save("Note saved");
+            }
+            if ui.button("Clear editor").clicked() {
+                self.selected_note = None;
+                self.note_title.clear();
+                self.note_content.clear();
+            }
+        });
+        for note in notes {
+            egui::CollapsingHeader::new(&note.title)
+                .id_salt(format!("note-{}", note.id))
+                .show(ui, |ui| {
+                    ui.label(&note.content);
+                    if ui.button("Edit").clicked() {
+                        self.selected_note = Some(note.id.clone());
+                        self.note_title = note.title.clone();
+                        self.note_content = note.content.clone();
+                    }
+                });
+        }
+    }
+
+    fn render_search_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Search");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search_query)
+                    .hint_text("Search sources, notes and insights")
+                    .desired_width(420.0),
+            );
+            if ui.button("Lexical search").clicked() {
+                self.search_results = lexical_search(&self.store.data, &self.search_query, 30);
+                self.status = format!(
+                    "Lexical search returned {} results",
+                    self.search_results.len()
+                );
+            }
+            if ui.button("Vector search").clicked() {
+                self.start_vector_search(ui.ctx());
+            }
+            if ui.button("Ask with model").clicked() {
+                self.start_ask(ui.ctx());
+            }
+        });
+        ui.label("Lexical search is always local. Vector search uses the configured embedding model and only searches indexed content. Ask grounds the configured chat model in the current results.");
+        ui.separator();
+        if !self.search_answer.is_empty() {
+            ui.group(|ui| {
+                ui.label(RichText::new("Answer").strong());
+                ui.label(&self.search_answer);
+                if ui.button("Save answer as note").clicked() {
+                    if let Some(notebook_id) = self.selected_notebook.clone() {
+                        let title = format!("Answer: {}", self.search_query.trim());
+                        let note = Note::new(
+                            title,
+                            self.search_answer.clone(),
+                            NoteType::Ai,
+                            Some(notebook_id),
+                        );
+                        self.store.data.notes.insert(note.id.clone(), note);
+                        self.save("Answer saved as note");
+                    } else {
+                        self.status = "Select a notebook before saving the answer".to_string();
+                    }
+                }
+            });
+            ui.separator();
+        }
+        let results = self.search_results.clone();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for result in results {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        if ui.link(RichText::new(&result.title).strong()).clicked() {
+                            match result.kind {
+                                crate::search::SearchResultKind::Source => {
+                                    self.selected_source = Some(result.item_id.clone());
+                                    self.tab = Tab::Notebook;
+                                }
+                                crate::search::SearchResultKind::Note => {
+                                    if let Some(note) =
+                                        self.store.data.notes.get(&result.item_id).cloned()
+                                    {
+                                        self.selected_note = Some(note.id.clone());
+                                        self.note_title = note.title;
+                                        self.note_content = note.content;
+                                        self.tab = Tab::Notebook;
+                                    }
+                                }
+                                crate::search::SearchResultKind::Insight => {
+                                    if let Some(insight) =
+                                        self.store.data.source_insights.get(&result.item_id)
+                                    {
+                                        self.selected_source = Some(insight.source_id.clone());
+                                        self.tab = Tab::Notebook;
+                                    }
+                                }
+                            }
+                        }
+                        ui.weak(format!("{:?} · score {:.3}", result.kind, result.score));
+                    });
+                    ui.label(&result.snippet);
+                });
+            }
+        });
+    }
+
+    fn render_chat_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Chat");
+        ui.horizontal(|ui| {
+            if ui.button("New notebook chat").clicked() {
+                let title = format!("Chat {}", self.store.data.chat_sessions.len() + 1);
+                let session = ChatSession::new(title, self.selected_notebook.clone(), None);
+                self.selected_chat = Some(session.id.clone());
+                self.store
+                    .data
+                    .chat_sessions
+                    .insert(session.id.clone(), session);
+                self.save("Chat session created");
+            }
+            if let Some(source_id) = self.selected_source.clone()
+                && ui.button("New source chat").clicked()
+            {
+                let title = self
+                    .store
+                    .data
+                    .sources
+                    .get(&source_id)
+                    .map(|source| format!("Chat: {}", source.title))
+                    .unwrap_or_else(|| "Source chat".to_string());
+                let session = ChatSession::new(title, None, Some(source_id));
+                self.selected_chat = Some(session.id.clone());
+                self.store
+                    .data
+                    .chat_sessions
+                    .insert(session.id.clone(), session);
+                self.save("Source chat created");
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Session");
+            let selected_title = self
+                .selected_chat
+                .as_ref()
+                .and_then(|id| self.store.data.chat_sessions.get(id))
+                .map(|session| session.title.clone())
+                .unwrap_or_else(|| "Select".to_string());
+            egui::ComboBox::from_id_salt("chat-session-picker")
+                .selected_text(selected_title)
+                .show_ui(ui, |ui| {
+                    let sessions = self
+                        .store
+                        .data
+                        .chat_sessions
+                        .values()
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    for session in sessions {
+                        if ui
+                            .selectable_label(
+                                self.selected_chat.as_ref() == Some(&session.id),
+                                &session.title,
+                            )
+                            .clicked()
+                        {
+                            self.selected_chat = Some(session.id.clone());
+                        }
+                    }
+                });
+        });
+        ui.separator();
+
+        let Some(session_id) = self.selected_chat.clone() else {
+            ui.label("Create or select a chat session.");
+            return;
+        };
+        let Some(session) = self.store.data.chat_sessions.get(&session_id).cloned() else {
+            return;
+        };
+        let height = ui.available_height() - 110.0;
+        egui::ScrollArea::vertical()
+            .id_salt("chat-messages")
+            .max_height(height.max(180.0))
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for message in &session.messages {
+                    let (label, color) = match message.role.as_str() {
+                        "user" => ("You", Color32::from_rgb(80, 130, 220)),
+                        "assistant" => ("Assistant", Color32::from_rgb(90, 170, 110)),
+                        _ => ("System", Color32::GRAY),
+                    };
+                    ui.vertical(|ui| {
+                        ui.colored_label(color, RichText::new(label).strong());
+                        ui.label(&message.content);
+                        ui.add_space(8.0);
+                    });
+                }
+            });
+        ui.separator();
+        ui.add(
+            egui::TextEdit::multiline(&mut self.chat_input)
+                .hint_text("Ask about this notebook or source")
+                .desired_rows(3)
+                .desired_width(f32::INFINITY),
+        );
+        if ui.button("Send").clicked() && !self.chat_input.trim().is_empty() {
+            let content = self.chat_input.trim().to_string();
+            self.chat_input.clear();
+            if let Some(session) = self.store.data.chat_sessions.get_mut(&session_id) {
+                session.messages.push(ChatMessage::new("user", content));
+                session.updated_at = now();
+            }
+            self.save("Message added");
+            self.start_chat_completion(ui.ctx(), session_id);
+        }
+    }
+
+    fn render_transformations_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Transformations");
+        ui.label(
+            "Transformations are reusable prompts that convert sources into structured insights.",
+        );
+        ui.separator();
+        ui.heading("Run");
+        let transformations = self
+            .store
+            .data
+            .transformations
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        let sources = self
+            .store
+            .data
+            .sources
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        ui.horizontal(|ui| {
+            ui.label("Transformation");
+            let selected = self
+                .selected_transformation
+                .as_ref()
+                .and_then(|id| self.store.data.transformations.get(id))
+                .map(|transformation| transformation.title.clone())
+                .unwrap_or_else(|| "Select".to_string());
+            egui::ComboBox::from_id_salt("transformation-picker")
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    for transformation in &transformations {
+                        if ui
+                            .selectable_label(
+                                self.selected_transformation.as_ref() == Some(&transformation.id),
+                                &transformation.title,
+                            )
+                            .clicked()
+                        {
+                            self.selected_transformation = Some(transformation.id.clone());
+                        }
+                    }
+                });
+            ui.label("Source");
+            let selected_source_title = self
+                .selected_source
+                .as_ref()
+                .and_then(|id| self.store.data.sources.get(id))
+                .map(|source| source.title.clone())
+                .unwrap_or_else(|| "Select".to_string());
+            egui::ComboBox::from_id_salt("source-picker")
+                .selected_text(selected_source_title)
+                .show_ui(ui, |ui| {
+                    for source in &sources {
+                        if ui
+                            .selectable_label(
+                                self.selected_source.as_ref() == Some(&source.id),
+                                &source.title,
+                            )
+                            .clicked()
+                        {
+                            self.selected_source = Some(source.id.clone());
+                        }
+                    }
+                });
+            if ui.button("Run transformation").clicked() {
+                if let (Some(transformation_id), Some(source_id)) = (
+                    self.selected_transformation.clone(),
+                    self.selected_source.clone(),
+                ) {
+                    self.start_transformation(ui.ctx(), transformation_id, source_id);
+                } else {
+                    self.status = "Select a transformation and a source first".to_string();
+                }
+            }
+        });
+        ui.separator();
+        for transformation in transformations {
+            egui::CollapsingHeader::new(&transformation.title)
+                .id_salt(format!("transformation-{}", transformation.id))
+                .show(ui, |ui| {
+                    ui.label(&transformation.description);
+                    ui.label(RichText::new("Prompt").strong());
+                    ui.label(&transformation.prompt);
+                });
+        }
+        ui.separator();
+        ui.heading("Create transformation");
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            ui.add(egui::TextEdit::singleline(&mut self.transformation_name).desired_width(160.0));
+            ui.label("Title");
+            ui.add(egui::TextEdit::singleline(&mut self.transformation_title).desired_width(180.0));
+        });
+        ui.add(
+            egui::TextEdit::singleline(&mut self.transformation_description)
+                .hint_text("Description")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add(
+            egui::TextEdit::multiline(&mut self.transformation_prompt)
+                .hint_text("Prompt template")
+                .desired_rows(4)
+                .desired_width(f32::INFINITY),
+        );
+        if ui.button("Create transformation").clicked()
+            && !self.transformation_name.trim().is_empty()
+            && !self.transformation_prompt.trim().is_empty()
+        {
+            let transformation = Transformation::new(
+                self.transformation_name.trim().to_string(),
+                if self.transformation_title.trim().is_empty() {
+                    self.transformation_name.trim().to_string()
+                } else {
+                    self.transformation_title.trim().to_string()
+                },
+                self.transformation_description.trim().to_string(),
+                self.transformation_prompt.trim().to_string(),
+                false,
+            );
+            self.store
+                .data
+                .transformations
+                .insert(transformation.id.clone(), transformation);
+            self.transformation_name.clear();
+            self.transformation_title.clear();
+            self.transformation_description.clear();
+            self.transformation_prompt.clear();
+            self.save("Transformation created");
+        }
+    }
+
+    fn render_models_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Models and credentials");
+        ui.label("API keys are stored in the operating-system keyring, never in the workspace JSON. OpenAI-compatible endpoints cover providers such as OpenRouter, LM Studio, DeepSeek, xAI, Groq and many self-hosted gateways.");
+        ui.separator();
+        ui.heading("Add credential");
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            ui.add(egui::TextEdit::singleline(&mut self.credential_name).desired_width(180.0));
+            ui.label("Provider");
+            egui::ComboBox::from_id_salt("credential-provider")
+                .selected_text(self.credential_provider.label())
+                .show_ui(ui, |ui| {
+                    for provider in ProviderKind::all() {
+                        ui.selectable_value(
+                            &mut self.credential_provider,
+                            provider,
+                            provider.label(),
+                        );
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Base URL");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.credential_base_url)
+                    .hint_text("optional; e.g. https://openrouter.ai/api/v1")
+                    .desired_width(380.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("API key");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.credential_api_key)
+                    .password(true)
+                    .desired_width(380.0),
+            );
+        });
+        if ui.button("Save credential").clicked() && !self.credential_name.trim().is_empty() {
+            let credential = Credential::new(
+                self.credential_name.trim().to_string(),
+                self.credential_provider,
+                self.credential_base_url.trim().to_string(),
+                !self.credential_api_key.trim().is_empty(),
+            );
+            let id = credential.id.clone();
+            if !self.credential_api_key.trim().is_empty()
+                && let Err(error) = ai::store_api_key(&id, self.credential_api_key.trim())
+            {
+                self.status =
+                    format!("Credential was not saved because keyring storage failed: {error:#}");
+                return;
+            }
+            self.store.data.credentials.insert(id, credential);
+            self.credential_name.clear();
+            self.credential_base_url.clear();
+            self.credential_api_key.clear();
+            self.save("Credential saved");
+        }
+        ui.separator();
+        ui.heading("Add model");
+        ui.horizontal(|ui| {
+            ui.label("Display name");
+            ui.add(egui::TextEdit::singleline(&mut self.model_name).desired_width(170.0));
+            ui.label("Model");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.model_identifier)
+                    .hint_text("gpt-4o-mini, llama3.1, ...")
+                    .desired_width(220.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Provider");
+            egui::ComboBox::from_id_salt("model-provider")
+                .selected_text(self.model_provider.label())
+                .show_ui(ui, |ui| {
+                    for provider in ProviderKind::all() {
+                        ui.selectable_value(&mut self.model_provider, provider, provider.label());
+                    }
+                });
+            ui.label("Type");
+            egui::ComboBox::from_id_salt("model-type")
+                .selected_text(self.model_type.label())
+                .show_ui(ui, |ui| {
+                    for model_type in ModelType::all() {
+                        ui.selectable_value(&mut self.model_type, model_type, model_type.label());
+                    }
+                });
+            ui.label("Credential");
+            let credential_label = self
+                .model_credential_id
+                .as_ref()
+                .and_then(|id| self.store.data.credentials.get(id))
+                .map(|credential| credential.name.clone())
+                .unwrap_or_else(|| "None".to_string());
+            egui::ComboBox::from_id_salt("model-credential")
+                .selected_text(credential_label)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(self.model_credential_id.is_none(), "None")
+                        .clicked()
+                    {
+                        self.model_credential_id = None;
+                    }
+                    let credentials = self
+                        .store
+                        .data
+                        .credentials
+                        .values()
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    for credential in credentials {
+                        if credential.provider == self.model_provider
+                            && ui
+                                .selectable_label(
+                                    self.model_credential_id.as_ref() == Some(&credential.id),
+                                    &credential.name,
+                                )
+                                .clicked()
+                        {
+                            self.model_credential_id = Some(credential.id.clone());
+                        }
+                    }
+                });
+        });
+        if ui.button("Save model").clicked()
+            && !self.model_name.trim().is_empty()
+            && !self.model_identifier.trim().is_empty()
+        {
+            let model = ModelConfig::new(
+                self.model_name.trim().to_string(),
+                self.model_provider,
+                self.model_identifier.trim().to_string(),
+                self.model_type,
+                self.model_credential_id.clone(),
+            );
+            let id = model.id.clone();
+            self.store.data.models.insert(id.clone(), model);
+            match self.model_type {
+                ModelType::Chat if self.store.data.settings.default_chat_model.is_none() => {
+                    self.store.data.settings.default_chat_model = Some(id.clone())
+                }
+                ModelType::Transformation
+                    if self
+                        .store
+                        .data
+                        .settings
+                        .default_transformation_model
+                        .is_none() =>
+                {
+                    self.store.data.settings.default_transformation_model = Some(id.clone())
+                }
+                ModelType::Embedding
+                    if self.store.data.settings.default_embedding_model.is_none() =>
+                {
+                    self.store.data.settings.default_embedding_model = Some(id.clone())
+                }
+                _ => {}
+            }
+            self.model_name.clear();
+            self.model_identifier.clear();
+            self.save("Model saved");
+        }
+        ui.separator();
+        ui.heading("Configured models");
+        let models = self.store.data.models.values().cloned().collect::<Vec<_>>();
+        for model in models {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&model.name).strong());
+                    ui.weak(format!(
+                        "{} · {} · {}",
+                        model.provider.label(),
+                        model.model_type.label(),
+                        model.model
+                    ));
+                    if ui.button("Test").clicked() {
+                        self.start_model_test(ui.ctx(), model.id.clone());
+                    }
+                    match model.model_type {
+                        ModelType::Chat => {
+                            if ui.button("Make chat default").clicked() {
+                                self.store.data.settings.default_chat_model =
+                                    Some(model.id.clone());
+                                self.save("Default chat model updated");
+                            }
+                        }
+                        ModelType::Transformation => {
+                            if ui.button("Make transformation default").clicked() {
+                                self.store.data.settings.default_transformation_model =
+                                    Some(model.id.clone());
+                                self.save("Default transformation model updated");
+                            }
+                        }
+                        ModelType::Embedding if ui.button("Make embedding default").clicked() => {
+                            self.store.data.settings.default_embedding_model =
+                                Some(model.id.clone());
+                            self.save("Default embedding model updated");
+                        }
+                        _ => {}
+                    }
+                });
+            });
+        }
+        ui.separator();
+        ui.heading("Credentials");
+        let credentials = self
+            .store
+            .data
+            .credentials
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for credential in credentials {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&credential.name).strong());
+                ui.weak(format!(
+                    "{} · key {}",
+                    credential.provider.label(),
+                    if credential.has_api_key {
+                        "stored"
+                    } else {
+                        "not stored"
+                    }
+                ));
+                if ui.button("Delete").clicked() {
+                    let in_use = self
+                        .store
+                        .data
+                        .models
+                        .values()
+                        .any(|model| model.credential_id.as_ref() == Some(&credential.id));
+                    if in_use {
+                        self.status = "Credential is still linked to a model".to_string();
+                    } else {
+                        if let Err(error) = ai::delete_api_key(&credential.id) {
+                            self.status = format!("Failed to delete keyring secret: {error:#}");
+                        }
+                        self.store.data.credentials.remove(&credential.id);
+                        self.save("Credential deleted");
+                    }
+                }
+            });
+        }
+    }
+
+    fn render_podcasts_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Podcasts");
+        ui.label("The Rust port currently generates podcast scripts locally through the configured chat model. Neural text-to-speech and audio rendering are represented in the data model but not implemented yet.");
+        ui.separator();
+        ui.heading("Speaker profiles");
+        let speakers = self
+            .store
+            .data
+            .speaker_profiles
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for speaker in &speakers {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&speaker.name).strong());
+                ui.weak(format!(
+                    "voice: {} · {}",
+                    speaker.voice, speaker.personality
+                ));
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.speaker_name)
+                    .hint_text("Speaker name")
+                    .desired_width(140.0),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.speaker_voice)
+                    .hint_text("Voice")
+                    .desired_width(120.0),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.speaker_personality)
+                    .hint_text("Personality")
+                    .desired_width(280.0),
+            );
+            if ui.button("Add speaker").clicked() && !self.speaker_name.trim().is_empty() {
+                let speaker = SpeakerProfile::new(
+                    self.speaker_name.trim().to_string(),
+                    self.speaker_voice.trim().to_string(),
+                    self.speaker_personality.trim().to_string(),
+                );
+                self.store
+                    .data
+                    .speaker_profiles
+                    .insert(speaker.id.clone(), speaker);
+                self.speaker_name.clear();
+                self.speaker_voice.clear();
+                self.speaker_personality.clear();
+                self.save("Speaker profile saved");
+            }
+        });
+        ui.separator();
+        ui.heading("Episode profiles");
+        let profiles = self
+            .store
+            .data
+            .episode_profiles
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for profile in &profiles {
+            egui::CollapsingHeader::new(&profile.name)
+                .id_salt(format!("episode-profile-{}", profile.id))
+                .show(ui, |ui| {
+                    ui.label(&profile.description);
+                    ui.label(&profile.prompt);
+                });
+        }
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.episode_profile_name)
+                    .hint_text("Profile name")
+                    .desired_width(160.0),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.episode_profile_description)
+                    .hint_text("Description")
+                    .desired_width(240.0),
+            );
+        });
+        ui.add(
+            egui::TextEdit::multiline(&mut self.episode_profile_prompt)
+                .hint_text("Podcast script prompt")
+                .desired_rows(3)
+                .desired_width(f32::INFINITY),
+        );
+        if ui.button("Add episode profile").clicked()
+            && !self.episode_profile_name.trim().is_empty()
+        {
+            let speaker_ids = self
+                .store
+                .data
+                .speaker_profiles
+                .keys()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>();
+            let profile = EpisodeProfile::new(
+                self.episode_profile_name.trim().to_string(),
+                self.episode_profile_description.trim().to_string(),
+                speaker_ids,
+                self.episode_profile_prompt.trim().to_string(),
+            );
+            self.store
+                .data
+                .episode_profiles
+                .insert(profile.id.clone(), profile);
+            self.episode_profile_name.clear();
+            self.episode_profile_description.clear();
+            self.episode_profile_prompt.clear();
+            self.save("Episode profile saved");
+        }
+        ui.separator();
+        ui.heading("Generate script");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.episode_title)
+                    .hint_text("Episode title")
+                    .desired_width(240.0),
+            );
+            let profile_label = self
+                .selected_episode_profile
+                .as_ref()
+                .and_then(|id| self.store.data.episode_profiles.get(id))
+                .map(|profile| profile.name.clone())
+                .unwrap_or_else(|| "Select profile".to_string());
+            egui::ComboBox::from_id_salt("episode-profile-picker")
+                .selected_text(profile_label)
+                .show_ui(ui, |ui| {
+                    for profile in &profiles {
+                        if ui
+                            .selectable_label(
+                                self.selected_episode_profile.as_ref() == Some(&profile.id),
+                                &profile.name,
+                            )
+                            .clicked()
+                        {
+                            self.selected_episode_profile = Some(profile.id.clone());
+                        }
+                    }
+                });
+            if ui.button("Generate").clicked() {
+                if let Some(notebook_id) = self.selected_notebook.clone() {
+                    self.start_podcast_script(ui.ctx(), notebook_id);
+                } else {
+                    self.status = "Select a notebook first".to_string();
+                }
+            }
+        });
+        ui.separator();
+        ui.heading("Episodes");
+        let episodes = self
+            .store
+            .data
+            .podcast_episodes
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for episode in episodes {
+            egui::CollapsingHeader::new(format!("{} · {:?}", episode.title, episode.status))
+                .id_salt(format!("episode-{}", episode.id))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(format!("episode-script-{}", episode.id))
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            ui.label(&episode.script);
+                        });
+                });
+        }
+    }
+
+    fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Settings");
+        ui.label(format!("Workspace file: {}", self.store.path().display()));
+        ui.label("Credentials are stored in the operating-system keyring and therefore do not travel with the workspace file.");
+        ui.separator();
+        let mut chunk_size = self.store.data.settings.chunk_size as u32;
+        let mut chunk_overlap = self.store.data.settings.chunk_overlap as u32;
+        let mut context_budget = self.store.data.settings.context_token_budget as u32;
+        ui.horizontal(|ui| {
+            ui.label("Chunk size (characters)");
+            ui.add(egui::DragValue::new(&mut chunk_size).range(200..=20_000));
+            ui.label("Overlap");
+            ui.add(egui::DragValue::new(&mut chunk_overlap).range(0..=5_000));
+            ui.label("Context budget");
+            ui.add(egui::DragValue::new(&mut context_budget).range(2_000..=500_000));
+        });
+        if chunk_size as usize != self.store.data.settings.chunk_size
+            || chunk_overlap as usize != self.store.data.settings.chunk_overlap
+            || context_budget as usize != self.store.data.settings.context_token_budget
+        {
+            self.store.data.settings.chunk_size = chunk_size as usize;
+            self.store.data.settings.chunk_overlap = chunk_overlap as usize;
+            self.store.data.settings.context_token_budget = context_budget as usize;
+            self.save("Settings updated");
+        }
+        ui.separator();
+        ui.heading("Default models");
+        self.model_default_picker(ui, "Chat", ModelType::Chat);
+        self.model_default_picker(ui, "Transformation", ModelType::Transformation);
+        self.model_default_picker(ui, "Embedding", ModelType::Embedding);
+        ui.separator();
+        ui.heading("Workspace transfer");
+        ui.horizontal(|ui| {
+            if ui.button("Export workspace JSON").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("open-notebook-workspace.json")
+                    .save_file()
+            {
+                match std::fs::copy(self.store.path(), &path) {
+                    Ok(_) => self.status = format!("Workspace exported to {}", path.display()),
+                    Err(error) => self.status = format!("Workspace export failed: {error}"),
+                }
+            }
+            if ui.button("Import workspace JSON").clicked() {
+                if self.confirm_workspace_import {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Workspace JSON", &["json"])
+                        .pick_file()
+                    {
+                        let imported =
+                            std::fs::read(&path)
+                                .map_err(anyhow::Error::from)
+                                .and_then(|bytes| {
+                                    serde_json::from_slice::<crate::model::Workspace>(&bytes)
+                                        .map_err(anyhow::Error::from)
+                                });
+                        match imported {
+                            Ok(mut workspace) => {
+                                workspace.seed_defaults();
+                                self.store.data = workspace;
+                                self.selected_notebook =
+                                    self.store.data.notebooks.keys().next().cloned();
+                                self.selected_source = None;
+                                self.selected_note = None;
+                                self.selected_chat = None;
+                                self.confirm_workspace_import = false;
+                                self.save(format!("Workspace imported from {}", path.display()));
+                            }
+                            Err(error) => {
+                                self.status = format!("Workspace import failed: {error:#}")
+                            }
+                        }
+                    }
+                } else {
+                    self.status = "Confirm replacement before importing a workspace".to_string();
+                }
+            }
+            ui.checkbox(
+                &mut self.confirm_workspace_import,
+                "replace current workspace",
+            );
+        });
+        ui.label("Export/import copies content and settings, but not API keys: those remain in each machine's operating-system keyring.");
+        ui.separator();
+        ui.heading("Migration status");
+        ui.label("Implemented now: notebooks, sources, notes, insights, transformations, chat sessions, model/credential configuration, lexical and vector search, PDF/text/URL ingestion, speaker/episode profiles and podcast scripts.");
+        ui.label("Not yet implemented: exact provider parity across all 24 upstream providers, streaming responses, background job queue semantics, audio synthesis, migration/import from SurrealDB, and the original Next.js UI information architecture.");
+    }
+
+    fn model_default_picker(&mut self, ui: &mut egui::Ui, label: &str, model_type: ModelType) {
+        let current = match model_type {
+            ModelType::Chat => self.store.data.settings.default_chat_model.clone(),
+            ModelType::Transformation => self
+                .store
+                .data
+                .settings
+                .default_transformation_model
+                .clone(),
+            ModelType::Embedding => self.store.data.settings.default_embedding_model.clone(),
+            _ => None,
+        };
+        let current_label = current
+            .as_ref()
+            .and_then(|id| self.store.data.models.get(id))
+            .map(|model| model.name.clone())
+            .unwrap_or_else(|| "None".to_string());
+        ui.horizontal(|ui| {
+            ui.label(format!("{label} model"));
+            egui::ComboBox::from_id_salt(format!("default-{label}"))
+                .selected_text(current_label)
+                .show_ui(ui, |ui| {
+                    let models = self
+                        .store
+                        .data
+                        .models
+                        .values()
+                        .filter(|model| model.model_type == model_type)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    for model in models {
+                        if ui
+                            .selectable_label(current.as_ref() == Some(&model.id), &model.name)
+                            .clicked()
+                        {
+                            match model_type {
+                                ModelType::Chat => {
+                                    self.store.data.settings.default_chat_model =
+                                        Some(model.id.clone())
+                                }
+                                ModelType::Transformation => {
+                                    self.store.data.settings.default_transformation_model =
+                                        Some(model.id.clone())
+                                }
+                                ModelType::Embedding => {
+                                    self.store.data.settings.default_embedding_model =
+                                        Some(model.id.clone())
+                                }
+                                _ => {}
+                            }
+                            self.save(format!("Default {label} model updated"));
+                        }
+                    }
+                });
+        });
+    }
+
+    fn start_url_import(&mut self, ctx: &Context, notebook_id: Option<Id>, url: String) {
+        let thread_url = url.clone();
+        self.spawn_with_context(ctx, format!("fetching {url}"), move |tx| {
+            let result = fetch_url(&thread_url).map_err(|error| format!("{error:#}"));
+            let _ = tx.send(BackgroundEvent::UrlImport {
+                notebook_id,
+                url,
+                result,
+            });
+        });
+    }
+
+    fn start_chat_completion(&mut self, ctx: &Context, session_id: Id) {
+        let Some(session) = self.store.data.chat_sessions.get(&session_id).cloned() else {
+            return;
+        };
+        let Some((model, credential)) = self.selected_model(ModelType::Chat) else {
+            self.status = "Configure a default chat model first".to_string();
+            return;
+        };
+        let context = if let Some(source_id) = session.source_id.as_ref() {
+            self.store
+                .data
+                .sources
+                .get(source_id)
+                .map(|source| format!("# Source: {}\n\n{}", source.title, source.full_text))
+                .unwrap_or_default()
+        } else if let Some(notebook_id) = session.notebook_id.as_ref() {
+            build_notebook_context(
+                &self.store.data,
+                notebook_id,
+                self.store.data.settings.context_token_budget,
+            )
+        } else {
+            String::new()
+        };
+        let mut messages = vec![(
+            "system".to_string(),
+            format!(
+                "You are Open Notebook, a precise research assistant. Answer using the supplied context when relevant. Cite which source or note informed important claims. If the context is insufficient, say what is missing.\n\nContext:\n{}",
+                truncate_chars(&context, self.store.data.settings.context_token_budget)
+            ),
+        )];
+        messages.extend(
+            session
+                .messages
+                .iter()
+                .map(|message| (message.role.clone(), message.content.clone())),
+        );
+        self.spawn_with_context(ctx, "chat completion", move |tx| {
+            let result = ai::chat_completion(&model, credential.as_ref(), &messages)
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(BackgroundEvent::Chat { session_id, result });
+        });
+    }
+
+    fn start_transformation(&mut self, ctx: &Context, transformation_id: Id, source_id: Id) {
+        let Some(transformation) = self
+            .store
+            .data
+            .transformations
+            .get(&transformation_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(source) = self.store.data.sources.get(&source_id).cloned() else {
+            return;
+        };
+        let Some((model, credential)) = self.selected_model(ModelType::Transformation) else {
+            self.status = "Configure a transformation or chat model first".to_string();
+            return;
+        };
+        let messages = vec![
+            ("system".to_string(), "You are a careful research transformation engine. Follow the user's transformation instructions exactly.".to_string()),
+            (
+                "user".to_string(),
+                format!(
+                    "Transformation: {}\n\nInstructions:\n{}\n\nSource title: {}\n\nSource content:\n{}",
+                    transformation.title,
+                    transformation.prompt,
+                    source.title,
+                    truncate_chars(&source.full_text, self.store.data.settings.context_token_budget)
+                ),
+            ),
+        ];
+        self.spawn_with_context(
+            ctx,
+            format!("running {}", transformation.title),
+            move |tx| {
+                let result = ai::chat_completion(&model, credential.as_ref(), &messages)
+                    .map_err(|error| format!("{error:#}"));
+                let _ = tx.send(BackgroundEvent::Transformation {
+                    source_id,
+                    transformation_id,
+                    result,
+                });
+            },
+        );
+    }
+
+    fn start_model_test(&mut self, ctx: &Context, model_id: Id) {
+        let Some(model) = self.store.data.models.get(&model_id).cloned() else {
+            return;
+        };
+        let credential = model
+            .credential_id
+            .as_ref()
+            .and_then(|id| self.store.data.credentials.get(id))
+            .cloned();
+        let model_name = model.name.clone();
+        self.spawn_with_context(ctx, format!("testing {model_name}"), move |tx| {
+            let result = ai::test_model_connection(&model, credential.as_ref())
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(BackgroundEvent::TestModel { model_name, result });
+        });
+    }
+
+    fn start_vector_index(&mut self, ctx: &Context) {
+        let Some(notebook_id) = self.selected_notebook.clone() else {
+            return;
+        };
+        let Some((model, credential)) = self.selected_model(ModelType::Embedding) else {
+            self.status = "Configure a default embedding model first".to_string();
+            return;
+        };
+        let chunk_size = self.store.data.settings.chunk_size;
+        let overlap = self.store.data.settings.chunk_overlap;
+        let sources = self
+            .store
+            .data
+            .sources
+            .values()
+            .filter(|source| source.notebook_ids.iter().any(|id| id == &notebook_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let source_ids = sources
+            .iter()
+            .map(|source| source.id.clone())
+            .collect::<Vec<_>>();
+        let notes = self
+            .store
+            .data
+            .notes
+            .values()
+            .filter(|note| note.notebook_id.as_ref() == Some(&notebook_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let insights = self
+            .store
+            .data
+            .source_insights
+            .values()
+            .filter(|insight| {
+                source_ids
+                    .iter()
+                    .any(|source_id| source_id == &insight.source_id)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        self.spawn_with_context(ctx, "embedding notebook", move |tx| {
+            let result = (|| {
+                let mut updates = Vec::new();
+                for source in sources {
+                    let chunks = chunk_text(&source.full_text, chunk_size, overlap);
+                    let mut embedded = Vec::new();
+                    for (order, chunk) in chunks.into_iter().enumerate() {
+                        let embedding = ai::embedding(&model, credential.as_ref(), &chunk)
+                            .map_err(|error| format!("{error:#}"))?;
+                        embedded.push((order, chunk, embedding));
+                    }
+                    updates.push(EmbeddingUpdate::Source {
+                        id: source.id,
+                        chunks: embedded,
+                    });
+                }
+                for note in notes {
+                    let embedding = ai::embedding(&model, credential.as_ref(), &note.content)
+                        .map_err(|error| format!("{error:#}"))?;
+                    updates.push(EmbeddingUpdate::Note {
+                        id: note.id,
+                        embedding,
+                    });
+                }
+                for insight in insights {
+                    let embedding = ai::embedding(&model, credential.as_ref(), &insight.content)
+                        .map_err(|error| format!("{error:#}"))?;
+                    updates.push(EmbeddingUpdate::Insight {
+                        id: insight.id,
+                        embedding,
+                    });
+                }
+                Ok(updates)
+            })();
+            let _ = tx.send(BackgroundEvent::VectorIndex { result });
+        });
+    }
+
+    fn start_ask(&mut self, ctx: &Context) {
+        if self.search_results.is_empty() {
+            self.search_results = lexical_search(&self.store.data, &self.search_query, 30);
+        }
+        if self.search_results.is_empty() {
+            self.status = "No search results are available to answer from".to_string();
+            return;
+        }
+        let Some((model, credential)) = self.selected_model(ModelType::Chat) else {
+            self.status = "Configure a default chat model first".to_string();
+            return;
+        };
+        let query = self.search_query.clone();
+        let context = build_search_context(
+            &self.store.data,
+            &self.search_results,
+            self.store.data.settings.context_token_budget,
+        );
+        let messages = vec![
+            (
+                "system".to_string(),
+                "You are Open Notebook's research answer engine. Answer only from the supplied search context when possible. Cite source and note titles inline. Distinguish evidence from inference and state when the context is insufficient.".to_string(),
+            ),
+            (
+                "user".to_string(),
+                format!("Question: {query}\n\nSearch context:\n{context}"),
+            ),
+        ];
+        self.spawn_with_context(ctx, "answering search query", move |tx| {
+            let result = ai::chat_completion(&model, credential.as_ref(), &messages)
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(BackgroundEvent::Ask { result });
+        });
+    }
+
+    fn start_vector_search(&mut self, ctx: &Context) {
+        let Some((model, credential)) = self.selected_model(ModelType::Embedding) else {
+            self.status = "Configure a default embedding model first".to_string();
+            return;
+        };
+        let query = self.search_query.clone();
+        if query.trim().is_empty() {
+            self.status = "Enter a search query first".to_string();
+            return;
+        }
+        self.spawn_with_context(ctx, "embedding query", move |tx| {
+            let result = ai::embedding(&model, credential.as_ref(), &query)
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(BackgroundEvent::VectorSearch { result });
+        });
+    }
+
+    fn start_podcast_script(&mut self, ctx: &Context, notebook_id: Id) {
+        let Some((model, credential)) = self.selected_model(ModelType::Chat) else {
+            self.status = "Configure a default chat model first".to_string();
+            return;
+        };
+        let title = if self.episode_title.trim().is_empty() {
+            format!("Episode {}", self.store.data.podcast_episodes.len() + 1)
+        } else {
+            self.episode_title.trim().to_string()
+        };
+        let profile_id = self
+            .selected_episode_profile
+            .clone()
+            .or_else(|| self.store.data.episode_profiles.keys().next().cloned());
+        let profile_prompt = profile_id
+            .as_ref()
+            .and_then(|id| self.store.data.episode_profiles.get(id))
+            .map(|profile| profile.prompt.clone())
+            .unwrap_or_else(|| "Create a concise two-speaker podcast script.".to_string());
+        let mut episode = PodcastEpisode::new(notebook_id.clone(), profile_id, title);
+        episode.status = EpisodeStatus::Draft;
+        let episode_id = episode.id.clone();
+        self.store
+            .data
+            .podcast_episodes
+            .insert(episode_id.clone(), episode);
+        self.episode_title.clear();
+        let context = build_notebook_context(
+            &self.store.data,
+            &notebook_id,
+            self.store.data.settings.context_token_budget,
+        );
+        let messages = vec![
+            ("system".to_string(), "You write accurate, engaging podcast scripts grounded only in the supplied research context.".to_string()),
+            ("user".to_string(), format!("{profile_prompt}\n\nResearch context:\n{}", truncate_chars(&context, self.store.data.settings.context_token_budget))),
+        ];
+        self.save("Podcast episode queued");
+        self.spawn_with_context(ctx, "generating podcast script", move |tx| {
+            let result = ai::chat_completion(&model, credential.as_ref(), &messages)
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(BackgroundEvent::PodcastScript { episode_id, result });
+        });
+    }
+}
+
+impl eframe::App for OpenNotebookApp {
+    fn logic(&mut self, _ctx: &Context, _frame: &mut eframe::Frame) {
+        self.drain_events();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::top("top-bar").show(ui, |ui| self.render_top_bar(ui));
+        egui::Panel::left("notebooks")
+            .default_size(250.0)
+            .show(ui, |ui| self.render_notebook_sidebar(ui));
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
+                Tab::Notebook => self.render_notebook_tab(ui),
+                Tab::Search => self.render_search_tab(ui),
+                Tab::Chat => self.render_chat_tab(ui),
+                Tab::Transformations => self.render_transformations_tab(ui),
+                Tab::Models => self.render_models_tab(ui),
+                Tab::Podcasts => self.render_podcasts_tab(ui),
+                Tab::Settings => self.render_settings_tab(ui),
+            });
+        });
+    }
+}
+
+fn build_search_context(
+    workspace: &Workspace,
+    results: &[SearchResult],
+    budget_chars: usize,
+) -> String {
+    let mut sections = Vec::new();
+    for result in results.iter().take(8) {
+        match result.kind {
+            crate::search::SearchResultKind::Source => {
+                if let Some(source) = workspace.sources.get(&result.item_id) {
+                    sections.push(format!(
+                        "## Source: {}
+
+{}",
+                        source.title, source.full_text
+                    ));
+                }
+            }
+            crate::search::SearchResultKind::Note => {
+                if let Some(note) = workspace.notes.get(&result.item_id) {
+                    sections.push(format!(
+                        "## Note: {}
+
+{}",
+                        note.title, note.content
+                    ));
+                }
+            }
+            crate::search::SearchResultKind::Insight => {
+                if let Some(insight) = workspace.source_insights.get(&result.item_id) {
+                    sections.push(format!(
+                        "## Insight: {}
+
+{}",
+                        result.title, insight.content
+                    ));
+                }
+            }
+        }
+    }
+    truncate_chars(
+        &sections.join(
+            "
+
+",
+        ),
+        budget_chars,
+    )
+}
+
+fn build_notebook_context(workspace: &Workspace, notebook_id: &Id, budget_chars: usize) -> String {
+    let mut sections = Vec::new();
+    for source in workspace
+        .sources
+        .values()
+        .filter(|source| source.notebook_ids.iter().any(|id| id == notebook_id))
+    {
+        let mut section = format!("## Source: {}\n\n{}", source.title, source.full_text);
+        let insights = workspace
+            .source_insights
+            .values()
+            .filter(|insight| insight.source_id == source.id)
+            .map(|insight| format!("- {}: {}", insight.insight_type, insight.content))
+            .collect::<Vec<_>>();
+        if !insights.is_empty() {
+            section.push_str("\n\nInsights:\n");
+            section.push_str(&insights.join("\n"));
+        }
+        sections.push(section);
+    }
+    for note in workspace
+        .notes
+        .values()
+        .filter(|note| note.notebook_id.as_ref() == Some(notebook_id))
+    {
+        sections.push(format!("## Note: {}\n\n{}", note.title, note.content));
+    }
+    truncate_chars(&sections.join("\n\n"), budget_chars)
+}
