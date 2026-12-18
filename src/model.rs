@@ -548,6 +548,12 @@ pub struct Settings {
     pub context_token_budget: usize,
     #[serde(default = "default_auto_embed")]
     pub auto_embed: bool,
+    #[serde(default = "default_language")]
+    pub language: String,
+}
+
+fn default_language() -> String {
+    "en-US".to_string()
 }
 
 fn default_auto_embed() -> bool {
@@ -567,6 +573,7 @@ impl Default for Settings {
             chunk_overlap: 240,
             context_token_budget: 24_000,
             auto_embed: true,
+            language: default_language(),
         }
     }
 }

@@ -1,6 +1,7 @@
 use crate::ai;
 use crate::citations::{CitationTarget, citation_key, extract_citations, resolve_citation};
 use crate::discovery;
+use crate::i18n::tr;
 use crate::import::{chunk_text, extract_file, fetch_url, truncate_chars};
 use crate::model::{
     ChatMessage, ChatSession, Credential, EpisodeProfile, EpisodeStatus, Id, ModelConfig,
@@ -227,6 +228,10 @@ impl OpenNotebookApp {
             event_tx,
             event_rx,
         }
+    }
+
+    fn lang(&self) -> crate::i18n::Language {
+        crate::i18n::Language::from_code(&self.store.data.settings.language)
     }
 
     fn save(&mut self, success_message: impl Into<String>) {
@@ -737,16 +742,16 @@ impl OpenNotebookApp {
 
     fn render_top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.heading("Open Notebook Rust");
+            ui.heading(tr(self.lang(), "Open Notebook Rust"));
             ui.separator();
             for (tab, label) in [
-                (Tab::Notebook, "Notebook"),
-                (Tab::Search, "Search"),
-                (Tab::Chat, "Chat"),
-                (Tab::Transformations, "Transformations"),
-                (Tab::Models, "Models"),
-                (Tab::Podcasts, "Podcasts"),
-                (Tab::Settings, "Settings"),
+                (Tab::Notebook, tr(self.lang(), "Notebook")),
+                (Tab::Search, tr(self.lang(), "Search")),
+                (Tab::Chat, tr(self.lang(), "Chat")),
+                (Tab::Transformations, tr(self.lang(), "Transformations")),
+                (Tab::Models, tr(self.lang(), "Models")),
+                (Tab::Podcasts, tr(self.lang(), "Podcasts")),
+                (Tab::Settings, tr(self.lang(), "Settings")),
             ] {
                 if ui.selectable_label(self.tab == tab, label).clicked() {
                     self.tab = tab;
@@ -765,14 +770,16 @@ impl OpenNotebookApp {
     }
 
     fn render_notebook_sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Notebooks");
-        ui.label("Name");
+        ui.heading(tr(self.lang(), "Notebooks"));
+        ui.label(tr(self.lang(), "Name"));
         ui.add(
             egui::TextEdit::singleline(&mut self.new_notebook_name).hint_text("Research notebook"),
         );
-        ui.label("Description");
+        ui.label(tr(self.lang(), "Description"));
         ui.add(egui::TextEdit::multiline(&mut self.new_notebook_description).desired_rows(2));
-        if ui.button("Create notebook").clicked() && !self.new_notebook_name.trim().is_empty() {
+        if ui.button(tr(self.lang(), "Create notebook")).clicked()
+            && !self.new_notebook_name.trim().is_empty()
+        {
             let notebook = Notebook::new(
                 self.new_notebook_name.trim().to_string(),
                 self.new_notebook_description.trim().to_string(),
@@ -839,8 +846,8 @@ impl OpenNotebookApp {
 
     fn render_notebook_tab(&mut self, ui: &mut egui::Ui) {
         let Some(notebook_id) = self.selected_notebook.clone() else {
-            ui.heading("Create or select a notebook");
-            ui.label("The notebook is the workspace that groups sources, notes, chats and generated episodes.");
+            ui.heading(tr(self.lang(), "Create or select a notebook"));
+            ui.label(tr(self.lang(), "The notebook is the workspace that groups sources, notes, chats and generated episodes."));
             return;
         };
         let Some(notebook) = self.store.data.notebooks.get(&notebook_id).cloned() else {
@@ -855,7 +862,9 @@ impl OpenNotebookApp {
                     .hint_text("rename")
                     .desired_width(160.0),
             );
-            if ui.button("Rename").clicked() && !self.rename_notebook_name.trim().is_empty() {
+            if ui.button(tr(self.lang(), "Rename")).clicked()
+                && !self.rename_notebook_name.trim().is_empty()
+            {
                 if let Some(stored) = self.store.data.notebooks.get_mut(&notebook_id) {
                     stored.name = self.rename_notebook_name.trim().to_string();
                     stored.updated_at = now();
@@ -868,10 +877,13 @@ impl OpenNotebookApp {
             ui.label(&notebook.description);
         }
         ui.horizontal(|ui| {
-            if ui.button("Index notebook embeddings").clicked() {
+            if ui
+                .button(tr(self.lang(), "Index notebook embeddings"))
+                .clicked()
+            {
                 self.start_vector_index(ui.ctx());
             }
-            ui.label("mode");
+            ui.label(tr(self.lang(), "mode"));
             for mode in [
                 RebuildMode::Missing,
                 RebuildMode::Existing,
@@ -887,17 +899,18 @@ impl OpenNotebookApp {
             .default_open(true)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Title");
+                    ui.label(tr(self.lang(), "Title"));
                     ui.add(egui::TextEdit::singleline(&mut self.source_title).desired_width(260.0));
                 });
-                ui.label("Paste text or Markdown");
+                ui.label(tr(self.lang(), "Paste text or Markdown"));
                 ui.add(
                     egui::TextEdit::multiline(&mut self.source_text)
                         .desired_rows(5)
                         .desired_width(f32::INFINITY),
                 );
                 ui.horizontal(|ui| {
-                    if ui.button("Add pasted text").clicked() && !self.source_text.trim().is_empty()
+                    if ui.button(tr(self.lang(), "Add pasted text")).clicked()
+                        && !self.source_text.trim().is_empty()
                     {
                         let title = if self.source_title.trim().is_empty() {
                             "Pasted text".to_string()
@@ -922,7 +935,7 @@ impl OpenNotebookApp {
                         self.auto_embed_item(ui.ctx(), AutoEmbedItem::Source(source_id.clone()));
                         self.auto_transform_source(ui.ctx(), source_id);
                     }
-                    if ui.button("Choose file").clicked()
+                    if ui.button(tr(self.lang(), "Choose file")).clicked()
                         && let Some(path) = rfd::FileDialog::new()
                             .add_filter(
                                 "Documents",
@@ -947,7 +960,7 @@ impl OpenNotebookApp {
                             .hint_text("file path")
                             .desired_width(280.0),
                     );
-                    if ui.button("Import file").clicked()
+                    if ui.button(tr(self.lang(), "Import file")).clicked()
                         && !self.source_file_path.trim().is_empty()
                     {
                         let path = PathBuf::from(self.source_file_path.trim());
@@ -989,13 +1002,15 @@ impl OpenNotebookApp {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label("URL");
+                    ui.label(tr(self.lang(), "URL"));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.source_url)
                             .hint_text("https://example.com/article")
                             .desired_width(360.0),
                     );
-                    if ui.button("Fetch URL").clicked() && !self.source_url.trim().is_empty() {
+                    if ui.button(tr(self.lang(), "Fetch URL")).clicked()
+                        && !self.source_url.trim().is_empty()
+                    {
                         let url = self.source_url.trim().to_string();
                         self.start_url_import(ui.ctx(), Some(notebook_id.clone()), url);
                         self.source_url.clear();
@@ -1030,17 +1045,17 @@ impl OpenNotebookApp {
                 .default_open(is_selected)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.button("Select").clicked() {
+                        if ui.button(tr(self.lang(), "Select")).clicked() {
                             self.selected_source = Some(source.id.clone());
                         }
-                        if ui.button("Remove from notebook").clicked() {
+                        if ui.button(tr(self.lang(), "Remove from notebook")).clicked() {
                             if let Some(stored) = self.store.data.sources.get_mut(&source.id) {
                                 stored.notebook_ids.retain(|id| id != &notebook_id);
                                 stored.updated_at = now();
                             }
                             self.save("Source unlinked");
                         }
-                        if ui.button("Delete source").clicked() {
+                        if ui.button(tr(self.lang(), "Delete source")).clicked() {
                             self.delete_source_cascade(&source.id);
                             self.save("Source deleted");
                         }
@@ -1062,7 +1077,8 @@ impl OpenNotebookApp {
                                 .show(ui, |ui| {
                                     ui.label(&insight.content);
                                     self.render_citation_buttons(ui, &insight.content);
-                                    if ui.button("Save insight as note").clicked() {
+                                    if ui.button(tr(self.lang(), "Save insight as note")).clicked()
+                                    {
                                         let note = Note::new(
                                             insight.insight_type.clone(),
                                             insight.content.clone(),
@@ -1093,7 +1109,7 @@ impl OpenNotebookApp {
         ui.separator();
         ui.heading(format!("Notes ({})", notes.len()));
         ui.horizontal(|ui| {
-            ui.label("Title");
+            ui.label(tr(self.lang(), "Title"));
             ui.add(egui::TextEdit::singleline(&mut self.note_title).desired_width(280.0));
         });
         ui.add(
@@ -1103,7 +1119,9 @@ impl OpenNotebookApp {
                 .desired_width(f32::INFINITY),
         );
         ui.horizontal(|ui| {
-            if ui.button("Save note").clicked() && !self.note_content.trim().is_empty() {
+            if ui.button(tr(self.lang(), "Save note")).clicked()
+                && !self.note_content.trim().is_empty()
+            {
                 let title = if self.note_title.trim().is_empty() {
                     "Untitled note".to_string()
                 } else {
@@ -1136,7 +1154,7 @@ impl OpenNotebookApp {
                     self.auto_embed_item(ui.ctx(), AutoEmbedItem::Note(note_id));
                 }
             }
-            if ui.button("Clear editor").clicked() {
+            if ui.button(tr(self.lang(), "Clear editor")).clicked() {
                 self.selected_note = None;
                 self.note_title.clear();
                 self.note_content.clear();
@@ -1150,12 +1168,12 @@ impl OpenNotebookApp {
                     ui.label(&note.content);
                     self.render_citation_buttons(ui, &note.content);
                     ui.horizontal(|ui| {
-                        if ui.button("Edit").clicked() {
+                        if ui.button(tr(self.lang(), "Edit")).clicked() {
                             self.selected_note = Some(note.id.clone());
                             self.note_title = note.title.clone();
                             self.note_content = note.content.clone();
                         }
-                        if ui.button("Delete").clicked() {
+                        if ui.button(tr(self.lang(), "Delete")).clicked() {
                             self.store.data.notes.remove(&note.id);
                             if self.selected_note.as_ref() == Some(&note.id) {
                                 self.selected_note = None;
@@ -1199,7 +1217,7 @@ impl OpenNotebookApp {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            ui.weak("Citations");
+            ui.weak(tr(self.lang(), "Citations"));
             for (target, label) in actions {
                 if ui.small_button(label).clicked() {
                     self.open_citation_target(&target);
@@ -1246,14 +1264,14 @@ impl OpenNotebookApp {
     }
 
     fn render_search_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Search");
+        ui.heading(tr(self.lang(), "Search"));
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.search_query)
                     .hint_text("Search sources, notes and insights")
                     .desired_width(420.0),
             );
-            if ui.button("Lexical search").clicked() {
+            if ui.button(tr(self.lang(), "Lexical search")).clicked() {
                 self.search_results = lexical_search(&self.store.data, &self.search_query, 30);
                 if self.search_current_notebook_only
                     && let Some(notebook_id) = self.selected_notebook.as_ref()
@@ -1266,10 +1284,10 @@ impl OpenNotebookApp {
                     self.search_results.len()
                 );
             }
-            if ui.button("Vector search").clicked() {
+            if ui.button(tr(self.lang(), "Vector search")).clicked() {
                 self.start_vector_search(ui.ctx());
             }
-            if ui.button("Ask with model").clicked() {
+            if ui.button(tr(self.lang(), "Ask with model")).clicked() {
                 self.start_ask(ui.ctx());
             }
             ui.checkbox(
@@ -1277,14 +1295,14 @@ impl OpenNotebookApp {
                 "only selected notebook",
             );
         });
-        ui.label("Lexical search is always local. Vector search uses the configured embedding model and only searches indexed content. Ask grounds the configured chat model in the current results.");
+        ui.label(tr(self.lang(), "Lexical search is always local. Vector search uses the configured embedding model and only searches indexed content. Ask grounds the configured chat model in the current results."));
         ui.separator();
         if !self.search_answer.is_empty() {
             ui.group(|ui| {
                 ui.label(RichText::new("Answer").strong());
                 ui.label(&self.search_answer);
                 self.render_citation_buttons(ui, &self.search_answer.clone());
-                if ui.button("Save answer as note").clicked() {
+                if ui.button(tr(self.lang(), "Save answer as note")).clicked() {
                     if let Some(notebook_id) = self.selected_notebook.clone() {
                         let title = format!("Answer: {}", self.search_query.trim());
                         let note = Note::new(
@@ -1344,9 +1362,9 @@ impl OpenNotebookApp {
     }
 
     fn render_chat_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Chat");
+        ui.heading(tr(self.lang(), "Chat"));
         ui.horizontal(|ui| {
-            if ui.button("New notebook chat").clicked() {
+            if ui.button(tr(self.lang(), "New notebook chat")).clicked() {
                 let title = format!("Chat {}", self.store.data.chat_sessions.len() + 1);
                 let session = ChatSession::new(title, self.selected_notebook.clone(), None);
                 self.selected_chat = Some(session.id.clone());
@@ -1357,7 +1375,7 @@ impl OpenNotebookApp {
                 self.save("Chat session created");
             }
             if let Some(source_id) = self.selected_source.clone()
-                && ui.button("New source chat").clicked()
+                && ui.button(tr(self.lang(), "New source chat")).clicked()
             {
                 let title = self
                     .store
@@ -1377,7 +1395,7 @@ impl OpenNotebookApp {
         });
 
         ui.horizontal(|ui| {
-            ui.label("Session");
+            ui.label(tr(self.lang(), "Session"));
             let selected_title = self
                 .selected_chat
                 .as_ref()
@@ -1427,13 +1445,16 @@ impl OpenNotebookApp {
                     .and_then(|id| self.store.data.models.get(id))
                     .map(|model| model.name.clone())
                     .unwrap_or_else(|| "Default".to_string());
-                ui.label("Model");
+                ui.label(tr(self.lang(), "Model"));
                 let mut model_selection = None;
                 egui::ComboBox::from_id_salt("chat-model-picker")
                     .selected_text(current_model_label)
                     .show_ui(ui, |ui| {
                         if ui
-                            .selectable_label(current_model_id.is_none(), "Default")
+                            .selectable_label(
+                                current_model_id.is_none(),
+                                tr(self.lang(), "Default"),
+                            )
                             .clicked()
                         {
                             model_selection = Some(None);
@@ -1475,7 +1496,7 @@ impl OpenNotebookApp {
         ui.separator();
 
         let Some(session_id) = self.selected_chat.clone() else {
-            ui.label("Create or select a chat session.");
+            ui.label(tr(self.lang(), "Create or select a chat session."));
             return;
         };
         let Some(session) = self.store.data.chat_sessions.get(&session_id).cloned() else {
@@ -1539,12 +1560,12 @@ impl OpenNotebookApp {
     }
 
     fn render_transformations_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Transformations");
+        ui.heading(tr(self.lang(), "Transformations"));
         ui.label(
             "Transformations are reusable prompts that convert sources into structured insights.",
         );
         ui.separator();
-        ui.heading("Run");
+        ui.heading(tr(self.lang(), "Run"));
         let transformations = self
             .store
             .data
@@ -1560,7 +1581,7 @@ impl OpenNotebookApp {
             .cloned()
             .collect::<Vec<_>>();
         ui.horizontal(|ui| {
-            ui.label("Transformation");
+            ui.label(tr(self.lang(), "Transformation"));
             let selected = self
                 .selected_transformation
                 .as_ref()
@@ -1582,7 +1603,7 @@ impl OpenNotebookApp {
                         }
                     }
                 });
-            ui.label("Source");
+            ui.label(tr(self.lang(), "Source"));
             let selected_source_title = self
                 .selected_source
                 .as_ref()
@@ -1604,7 +1625,7 @@ impl OpenNotebookApp {
                         }
                     }
                 });
-            if ui.button("Run transformation").clicked() {
+            if ui.button(tr(self.lang(), "Run transformation")).clicked() {
                 if let (Some(transformation_id), Some(source_id)) = (
                     self.selected_transformation.clone(),
                     self.selected_source.clone(),
@@ -1626,7 +1647,7 @@ impl OpenNotebookApp {
                     ui.horizontal(|ui| {
                         let mut apply_default = transformation.apply_default;
                         if ui
-                            .checkbox(&mut apply_default, "apply to new sources")
+                            .checkbox(&mut apply_default, tr(self.lang(), "apply to new sources"))
                             .changed()
                         {
                             if let Some(stored) =
@@ -1637,7 +1658,7 @@ impl OpenNotebookApp {
                             }
                             let _ = self.store.save();
                         }
-                        if ui.button("Delete").clicked() {
+                        if ui.button(tr(self.lang(), "Delete")).clicked() {
                             self.store.data.transformations.remove(&transformation.id);
                             if self.selected_transformation.as_ref() == Some(&transformation.id) {
                                 self.selected_transformation = None;
@@ -1648,11 +1669,11 @@ impl OpenNotebookApp {
                 });
         }
         ui.separator();
-        ui.heading("Create transformation");
+        ui.heading(tr(self.lang(), "Create transformation"));
         ui.horizontal(|ui| {
-            ui.label("Name");
+            ui.label(tr(self.lang(), "Name"));
             ui.add(egui::TextEdit::singleline(&mut self.transformation_name).desired_width(160.0));
-            ui.label("Title");
+            ui.label(tr(self.lang(), "Title"));
             ui.add(egui::TextEdit::singleline(&mut self.transformation_title).desired_width(180.0));
         });
         ui.add(
@@ -1666,7 +1687,9 @@ impl OpenNotebookApp {
                 .desired_rows(4)
                 .desired_width(f32::INFINITY),
         );
-        if ui.button("Create transformation").clicked()
+        if ui
+            .button(tr(self.lang(), "Create transformation"))
+            .clicked()
             && !self.transformation_name.trim().is_empty()
             && !self.transformation_prompt.trim().is_empty()
         {
@@ -1694,14 +1717,14 @@ impl OpenNotebookApp {
     }
 
     fn render_models_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Models and credentials");
-        ui.label("API keys are stored in the operating-system keyring, never in the workspace JSON. OpenAI-compatible endpoints cover providers such as OpenRouter, LM Studio, DeepSeek, xAI, Groq and many self-hosted gateways.");
+        ui.heading(tr(self.lang(), "Models and credentials"));
+        ui.label(tr(self.lang(), "API keys are stored in the operating-system keyring, never in the workspace JSON. OpenAI-compatible endpoints cover providers such as OpenRouter, LM Studio, DeepSeek, xAI, Groq and many self-hosted gateways."));
         ui.separator();
-        ui.heading("Add credential");
+        ui.heading(tr(self.lang(), "Add credential"));
         ui.horizontal(|ui| {
-            ui.label("Name");
+            ui.label(tr(self.lang(), "Name"));
             ui.add(egui::TextEdit::singleline(&mut self.credential_name).desired_width(180.0));
-            ui.label("Provider");
+            ui.label(tr(self.lang(), "Provider"));
             egui::ComboBox::from_id_salt("credential-provider")
                 .selected_text(self.credential_provider.label())
                 .show_ui(ui, |ui| {
@@ -1715,7 +1738,7 @@ impl OpenNotebookApp {
                 });
         });
         ui.horizontal(|ui| {
-            ui.label("Base URL");
+            ui.label(tr(self.lang(), "Base URL"));
             ui.add(
                 egui::TextEdit::singleline(&mut self.credential_base_url)
                     .hint_text(if self.credential_provider.default_base_url().is_empty() {
@@ -1727,7 +1750,7 @@ impl OpenNotebookApp {
             );
         });
         ui.horizontal(|ui| {
-            ui.label("API key");
+            ui.label(tr(self.lang(), "API key"));
             ui.add(
                 egui::TextEdit::singleline(&mut self.credential_api_key)
                     .password(true)
@@ -1737,7 +1760,9 @@ impl OpenNotebookApp {
         if let Some(note) = self.credential_provider.implementation_note() {
             ui.weak(note);
         }
-        if ui.button("Save credential").clicked() && !self.credential_name.trim().is_empty() {
+        if ui.button(tr(self.lang(), "Save credential")).clicked()
+            && !self.credential_name.trim().is_empty()
+        {
             if self.credential_provider.default_base_url().is_empty()
                 && self.credential_base_url.trim().is_empty()
             {
@@ -1768,11 +1793,11 @@ impl OpenNotebookApp {
             self.save("Credential saved");
         }
         ui.separator();
-        ui.heading("Add model");
+        ui.heading(tr(self.lang(), "Add model"));
         ui.horizontal(|ui| {
-            ui.label("Display name");
+            ui.label(tr(self.lang(), "Display name"));
             ui.add(egui::TextEdit::singleline(&mut self.model_name).desired_width(170.0));
-            ui.label("Model");
+            ui.label(tr(self.lang(), "Model"));
             ui.add(
                 egui::TextEdit::singleline(&mut self.model_identifier)
                     .hint_text("gpt-4o-mini, llama3.1, ...")
@@ -1780,7 +1805,7 @@ impl OpenNotebookApp {
             );
         });
         ui.horizontal(|ui| {
-            ui.label("Provider");
+            ui.label(tr(self.lang(), "Provider"));
             egui::ComboBox::from_id_salt("model-provider")
                 .selected_text(self.model_provider.label())
                 .show_ui(ui, |ui| {
@@ -1788,7 +1813,7 @@ impl OpenNotebookApp {
                         ui.selectable_value(&mut self.model_provider, provider, provider.label());
                     }
                 });
-            ui.label("Type");
+            ui.label(tr(self.lang(), "Type"));
             egui::ComboBox::from_id_salt("model-type")
                 .selected_text(self.model_type.label())
                 .show_ui(ui, |ui| {
@@ -1796,7 +1821,7 @@ impl OpenNotebookApp {
                         ui.selectable_value(&mut self.model_type, model_type, model_type.label());
                     }
                 });
-            ui.label("Credential");
+            ui.label(tr(self.lang(), "Credential"));
             let credential_label = self
                 .model_credential_id
                 .as_ref()
@@ -1807,7 +1832,10 @@ impl OpenNotebookApp {
                 .selected_text(credential_label)
                 .show_ui(ui, |ui| {
                     if ui
-                        .selectable_label(self.model_credential_id.is_none(), "None")
+                        .selectable_label(
+                            self.model_credential_id.is_none(),
+                            tr(self.lang(), "None"),
+                        )
                         .clicked()
                     {
                         self.model_credential_id = None;
@@ -1836,7 +1864,7 @@ impl OpenNotebookApp {
         if let Some(note) = self.model_provider.implementation_note() {
             ui.weak(note);
         }
-        if ui.button("Save model").clicked()
+        if ui.button(tr(self.lang(), "Save model")).clicked()
             && !self.model_name.trim().is_empty()
             && !self.model_identifier.trim().is_empty()
         {
@@ -1909,7 +1937,7 @@ impl OpenNotebookApp {
             self.save("Model saved");
         }
         ui.separator();
-        ui.heading("Configured models");
+        ui.heading(tr(self.lang(), "Configured models"));
         let models = self.store.data.models.values().cloned().collect::<Vec<_>>();
         for model in models {
             ui.group(|ui| {
@@ -1921,42 +1949,53 @@ impl OpenNotebookApp {
                         model.model_type.label(),
                         model.model
                     ));
-                    if ui.button("Test").clicked() {
+                    if ui.button(tr(self.lang(), "Test")).clicked() {
                         self.start_model_test(ui.ctx(), model.id.clone());
                     }
-                    if ui.button("Delete").clicked() {
+                    if ui.button(tr(self.lang(), "Delete")).clicked() {
                         self.delete_model_cascade(&model.id);
                         self.save("Model deleted");
                     }
                     match model.model_type {
                         ModelType::Chat => {
-                            if ui.button("Make chat default").clicked() {
+                            if ui.button(tr(self.lang(), "Make chat default")).clicked() {
                                 self.store.data.settings.default_chat_model =
                                     Some(model.id.clone());
                                 self.save("Default chat model updated");
                             }
                         }
                         ModelType::Transformation => {
-                            if ui.button("Make transformation default").clicked() {
+                            if ui
+                                .button(tr(self.lang(), "Make transformation default"))
+                                .clicked()
+                            {
                                 self.store.data.settings.default_transformation_model =
                                     Some(model.id.clone());
                                 self.save("Default transformation model updated");
                             }
                         }
-                        ModelType::Embedding if ui.button("Make embedding default").clicked() => {
+                        ModelType::Embedding
+                            if ui
+                                .button(tr(self.lang(), "Make embedding default"))
+                                .clicked() =>
+                        {
                             self.store.data.settings.default_embedding_model =
                                 Some(model.id.clone());
                             self.save("Default embedding model updated");
                         }
                         ModelType::TextToSpeech
-                            if ui.button("Make text-to-speech default").clicked() =>
+                            if ui
+                                .button(tr(self.lang(), "Make text-to-speech default"))
+                                .clicked() =>
                         {
                             self.store.data.settings.default_text_to_speech_model =
                                 Some(model.id.clone());
                             self.save("Default text-to-speech model updated");
                         }
                         ModelType::SpeechToText
-                            if ui.button("Make speech-to-text default").clicked() =>
+                            if ui
+                                .button(tr(self.lang(), "Make speech-to-text default"))
+                                .clicked() =>
                         {
                             self.store.data.settings.default_speech_to_text_model =
                                 Some(model.id.clone());
@@ -1968,7 +2007,7 @@ impl OpenNotebookApp {
             });
         }
         ui.separator();
-        ui.heading("Credentials");
+        ui.heading(tr(self.lang(), "Credentials"));
         let credentials = self
             .store
             .data
@@ -1988,10 +2027,10 @@ impl OpenNotebookApp {
                         "not stored"
                     }
                 ));
-                if ui.button("Discover models").clicked() {
+                if ui.button(tr(self.lang(), "Discover models")).clicked() {
                     self.start_model_discovery(ui.ctx(), credential.clone());
                 }
-                if ui.button("Delete").clicked() {
+                if ui.button(tr(self.lang(), "Delete")).clicked() {
                     let in_use = self
                         .store
                         .data
@@ -2013,10 +2052,10 @@ impl OpenNotebookApp {
     }
 
     fn render_podcasts_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Podcasts");
-        ui.label("Episodes are generated in two stages (outline, then per-segment transcript) through the configured chat model and synthesized to MP3 with each speaker's voice and voice model.");
+        ui.heading(tr(self.lang(), "Podcasts"));
+        ui.label(tr(self.lang(), "Episodes are generated in two stages (outline, then per-segment transcript) through the configured chat model and synthesized to MP3 with each speaker's voice and voice model."));
         ui.separator();
-        ui.heading("Speaker profiles");
+        ui.heading(tr(self.lang(), "Speaker profiles"));
         let speakers = self
             .store
             .data
@@ -2042,7 +2081,10 @@ impl OpenNotebookApp {
                     .selected_text(voice_model_label)
                     .show_ui(ui, |ui| {
                         if ui
-                            .selectable_label(speaker.voice_model_id.is_none(), "default TTS")
+                            .selectable_label(
+                                speaker.voice_model_id.is_none(),
+                                tr(self.lang(), "default TTS"),
+                            )
                             .clicked()
                         {
                             voice_model_selection = Some(None);
@@ -2072,7 +2114,7 @@ impl OpenNotebookApp {
                     }
                     let _ = self.store.save();
                 }
-                if ui.button("Delete").clicked() {
+                if ui.button(tr(self.lang(), "Delete")).clicked() {
                     self.delete_speaker_cascade(&speaker.id);
                     self.save("Speaker profile deleted");
                 }
@@ -2094,7 +2136,9 @@ impl OpenNotebookApp {
                     .hint_text("Personality")
                     .desired_width(280.0),
             );
-            if ui.button("Add speaker").clicked() && !self.speaker_name.trim().is_empty() {
+            if ui.button(tr(self.lang(), "Add speaker")).clicked()
+                && !self.speaker_name.trim().is_empty()
+            {
                 let speaker = SpeakerProfile::new(
                     self.speaker_name.trim().to_string(),
                     self.speaker_voice.trim().to_string(),
@@ -2111,7 +2155,7 @@ impl OpenNotebookApp {
             }
         });
         ui.separator();
-        ui.heading("Episode profiles");
+        ui.heading(tr(self.lang(), "Episode profiles"));
         let profiles = self
             .store
             .data
@@ -2126,7 +2170,7 @@ impl OpenNotebookApp {
                     ui.label(&profile.description);
                     ui.label(format!("{} segments", profile.num_segments));
                     ui.label(&profile.prompt);
-                    if ui.button("Delete profile").clicked() {
+                    if ui.button(tr(self.lang(), "Delete profile")).clicked() {
                         self.store.data.episode_profiles.remove(&profile.id);
                         for episode in self.store.data.podcast_episodes.values_mut() {
                             if episode.episode_profile_id.as_ref() == Some(&profile.id) {
@@ -2160,10 +2204,10 @@ impl OpenNotebookApp {
                 .desired_width(f32::INFINITY),
         );
         ui.horizontal(|ui| {
-            ui.label("Segments");
+            ui.label(tr(self.lang(), "Segments"));
             ui.add(egui::DragValue::new(&mut self.episode_profile_num_segments).range(1..=20));
         });
-        if ui.button("Add episode profile").clicked()
+        if ui.button(tr(self.lang(), "Add episode profile")).clicked()
             && !self.episode_profile_name.trim().is_empty()
         {
             let speaker_ids = self
@@ -2191,7 +2235,7 @@ impl OpenNotebookApp {
             self.save("Episode profile saved");
         }
         ui.separator();
-        ui.heading("Generate script");
+        ui.heading(tr(self.lang(), "Generate script"));
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.episode_title)
@@ -2219,7 +2263,7 @@ impl OpenNotebookApp {
                         }
                     }
                 });
-            if ui.button("Generate").clicked() {
+            if ui.button(tr(self.lang(), "Generate")).clicked() {
                 if let Some(notebook_id) = self.selected_notebook.clone() {
                     self.start_podcast_script(ui.ctx(), notebook_id);
                 } else {
@@ -2228,7 +2272,7 @@ impl OpenNotebookApp {
             }
         });
         ui.separator();
-        ui.heading("Episodes");
+        ui.heading(tr(self.lang(), "Episodes"));
         let episodes = self
             .store
             .data
@@ -2241,15 +2285,15 @@ impl OpenNotebookApp {
                 .id_salt(format!("episode-{}", episode.id))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.button("Generate audio").clicked() {
+                        if ui.button(tr(self.lang(), "Generate audio")).clicked() {
                             self.start_podcast_audio(ui.ctx(), episode.id.clone());
                         }
                         if matches!(episode.status, EpisodeStatus::Failed(_))
-                            && ui.button("Retry generation").clicked()
+                            && ui.button(tr(self.lang(), "Retry generation")).clicked()
                         {
                             self.retry_episode(ui.ctx(), episode.id.clone());
                         }
-                        if ui.button("Delete episode").clicked() {
+                        if ui.button(tr(self.lang(), "Delete episode")).clicked() {
                             self.store.data.podcast_episodes.remove(&episode.id);
                             self.save("Episode deleted");
                         }
@@ -2268,19 +2312,19 @@ impl OpenNotebookApp {
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Settings");
+        ui.heading(tr(self.lang(), "Settings"));
         ui.label(format!("Workspace file: {}", self.store.path().display()));
-        ui.label("Credentials are stored in the operating-system keyring and therefore do not travel with the workspace file.");
+        ui.label(tr(self.lang(), "Credentials are stored in the operating-system keyring and therefore do not travel with the workspace file."));
         ui.separator();
         let mut chunk_size = self.store.data.settings.chunk_size as u32;
         let mut chunk_overlap = self.store.data.settings.chunk_overlap as u32;
         let mut context_budget = self.store.data.settings.context_token_budget as u32;
         ui.horizontal(|ui| {
-            ui.label("Chunk size (characters)");
+            ui.label(tr(self.lang(), "Chunk size (characters)"));
             ui.add(egui::DragValue::new(&mut chunk_size).range(200..=20_000));
-            ui.label("Overlap");
+            ui.label(tr(self.lang(), "Overlap"));
             ui.add(egui::DragValue::new(&mut chunk_overlap).range(0..=5_000));
-            ui.label("Context budget");
+            ui.label(tr(self.lang(), "Context budget"));
             ui.add(egui::DragValue::new(&mut context_budget).range(2_000..=500_000));
         });
         if chunk_size as usize != self.store.data.settings.chunk_size
@@ -2296,24 +2340,46 @@ impl OpenNotebookApp {
         if ui
             .checkbox(
                 &mut auto_embed,
-                "Automatically embed new sources, notes, and insights in the background",
+                tr(
+                    self.lang(),
+                    "Automatically embed new sources, notes, and insights in the background",
+                ),
             )
             .changed()
         {
             self.store.data.settings.auto_embed = auto_embed;
             self.save("Settings updated");
         }
+        let current_language = self.lang();
+        ui.horizontal(|ui| {
+            ui.label(tr(self.lang(), "Language"));
+            egui::ComboBox::from_id_salt("interface-language")
+                .selected_text(current_language.label())
+                .show_ui(ui, |ui| {
+                    for language in crate::i18n::Language::all() {
+                        if ui
+                            .selectable_label(language == current_language, language.label())
+                            .clicked()
+                        {
+                            self.store.data.settings.language = language.code().to_string();
+                            self.save("Settings updated");
+                        }
+                    }
+                });
+        });
         ui.separator();
-        ui.heading("Default models");
+        ui.heading(tr(self.lang(), "Default models"));
         self.model_default_picker(ui, "Chat", ModelType::Chat);
         self.model_default_picker(ui, "Transformation", ModelType::Transformation);
         self.model_default_picker(ui, "Embedding", ModelType::Embedding);
         self.model_default_picker(ui, "Text to speech", ModelType::TextToSpeech);
         self.model_default_picker(ui, "Speech to text", ModelType::SpeechToText);
         ui.separator();
-        ui.heading("Workspace transfer");
+        ui.heading(tr(self.lang(), "Workspace transfer"));
         ui.horizontal(|ui| {
-            if ui.button("Export workspace JSON").clicked()
+            if ui
+                .button(tr(self.lang(), "Export workspace JSON"))
+                .clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .set_file_name("open-notebook-workspace.json")
                     .save_file()
@@ -2323,7 +2389,10 @@ impl OpenNotebookApp {
                     Err(error) => self.status = format!("Workspace export failed: {error}"),
                 }
             }
-            if ui.button("Import workspace JSON").clicked() {
+            if ui
+                .button(tr(self.lang(), "Import workspace JSON"))
+                .clicked()
+            {
                 if self.confirm_workspace_import {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("Workspace JSON", &["json"])
@@ -2363,7 +2432,7 @@ impl OpenNotebookApp {
             );
         });
         ui.horizontal(|ui| {
-            if ui.button("Import legacy SurrealDB dump").clicked()
+            if ui.button(tr(self.lang(), "Import legacy SurrealDB dump")).clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("SurrealDB dump", &["surql", "sql", "txt"])
                     .pick_file()
@@ -2390,10 +2459,10 @@ impl OpenNotebookApp {
                     }
                 }
             }
-            ui.weak("Merges notebooks, sources, notes, embeddings, models, profiles, and episodes from a .surql export.");
+            ui.weak(tr(self.lang(), "Merges notebooks, sources, notes, embeddings, models, profiles, and episodes from a .surql export."));
         });
         ui.horizontal(|ui| {
-            if ui.button("Import legacy chat checkpoints").clicked()
+            if ui.button(tr(self.lang(), "Import legacy chat checkpoints")).clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("LangGraph checkpoints", &["sqlite", "sqlite3", "db"])
                     .pick_file()
@@ -2415,13 +2484,13 @@ impl OpenNotebookApp {
                     }
                 }
             }
-            ui.weak("Imports messages from the upstream data/sqlite-db/checkpoints.sqlite file. Import the .surql dump first to preserve titles and notebook/source links.");
+            ui.weak(tr(self.lang(), "Imports messages from the upstream data/sqlite-db/checkpoints.sqlite file. Import the .surql dump first to preserve titles and notebook/source links."));
         });
-        ui.label("Export/import copies content and settings, but not API keys: those remain in each machine's operating-system keyring.");
+        ui.label(tr(self.lang(), "Export/import copies content and settings, but not API keys: those remain in each machine's operating-system keyring."));
         ui.separator();
-        ui.heading("Migration status");
-        ui.label("Implemented now: notebooks, sources, notes, insights, transformations, streaming chat with citations, model/credential configuration, notebook-scoped lexical and vector search, PDF/DOCX/EPUB/text/URL/YouTube/audio ingestion, Azure OpenAI deployments, Vertex AI service-account OAuth, speaker/episode profiles, two-stage podcast generation with multi-speaker audio, per-chat model overrides, insight-to-note actions, automatic background embedding with rebuild modes, retry classification for provider errors, cascading delete/rename operations, automatic transformations on ingestion, per-speaker voice models, failed-episode retry, provider model discovery with automatic registration, MiniMax native speech synthesis, legacy SurrealDB dump import, and SQLite chat checkpoint import.");
-        ui.label("Not yet implemented: exact upstream background job queue semantics, content extraction engines (Docling), i18n, and the original Next.js UI information architecture.");
+        ui.heading(tr(self.lang(), "Migration status"));
+        ui.label(tr(self.lang(), "Implemented now: notebooks, sources, notes, insights, transformations, streaming chat with citations, model/credential configuration, notebook-scoped lexical and vector search, PDF/DOCX/EPUB/text/URL/YouTube/audio ingestion, Azure OpenAI deployments, Vertex AI service-account OAuth, speaker/episode profiles, two-stage podcast generation with multi-speaker audio, per-chat model overrides, insight-to-note actions, automatic background embedding with rebuild modes, retry classification for provider errors, cascading delete/rename operations, automatic transformations on ingestion, per-speaker voice models, failed-episode retry, provider model discovery with automatic registration, MiniMax native speech synthesis, interface internationalization in the upstream locale set, legacy SurrealDB dump import, and SQLite chat checkpoint import."));
+        ui.label(tr(self.lang(), "Not yet implemented: exact upstream background job queue semantics, content extraction engines (Docling), and the original Next.js UI information architecture. CJK interface translations cover shared vocabulary, with English fallback elsewhere."));
     }
 
     fn model_default_picker(&mut self, ui: &mut egui::Ui, label: &str, model_type: ModelType) {
