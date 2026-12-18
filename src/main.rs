@@ -1,6 +1,7 @@
 mod ai;
 mod app;
 mod citations;
+mod discovery;
 mod import;
 mod legacy;
 mod legacy_chat;

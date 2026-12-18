@@ -1,5 +1,5 @@
 use crate::model::{Credential, ModelConfig, ModelType, ProviderKind};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use keyring::Entry;
 use reqwest::blocking::{Client, multipart};
@@ -244,6 +244,7 @@ fn text_to_speech_once(
             elevenlabs_text_to_speech(client, model, credential, input, voice)
         }
         ProviderKind::Deepgram => deepgram_text_to_speech(client, model, credential, input),
+        ProviderKind::MiniMax => minimax_text_to_speech(client, model, credential, input, voice),
         _ => Err(unsupported("text to speech", model)),
     }
 }
@@ -772,6 +773,115 @@ fn deepgram_text_to_speech(
         .map(|bytes| bytes.to_vec())
 }
 
+/// MiniMax native speech synthesis (`/v1/t2a_v2`). The group ID required by
+/// the endpoint is a claim inside the JWT API key, matching how upstream's
+/// esperanto adapter resolves it; the payload is decoded without verifying
+/// the signature because the key itself is the credential.
+fn minimax_text_to_speech(
+    client: &Client,
+    model: &ModelConfig,
+    credential: Option<&Credential>,
+    input: &str,
+    voice: &str,
+) -> Result<Vec<u8>> {
+    let key = credential_key(model, credential)?
+        .context("MiniMax speech synthesis requires an API key")?;
+    let group_id =
+        minimax_group_id(&key).context("MiniMax API key is not a JWT carrying a GroupID claim")?;
+    let voice_id = if voice.trim().is_empty() {
+        "male-qn-qingse"
+    } else {
+        voice
+    };
+    let response = client
+        .post(format!("{}/t2a_v2", base_url(model, credential)))
+        .query(&[("GroupId", group_id.as_str())])
+        .header("Authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": model.model,
+            "text": input,
+            "stream": false,
+            "voice_setting": {
+                "voice_id": voice_id,
+                "speed": 1.0,
+                "vol": 1.0,
+                "pitch": 0,
+            },
+            "audio_setting": {
+                "format": "mp3",
+                "sample_rate": 32000,
+                "bitrate": 128000,
+                "channel": 1,
+            },
+        }))
+        .send()
+        .context("MiniMax speech request failed")?;
+    let response = ensure_success(response, "MiniMax text to speech")?;
+    let value: Value = response
+        .json()
+        .context("invalid MiniMax speech response JSON")?;
+    if let Some(message) = value
+        .pointer("/base_resp/status_msg")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty() && *message != "success")
+    {
+        bail!("MiniMax speech synthesis failed: {message}");
+    }
+    let hex_audio = value
+        .pointer("/data/audio")
+        .and_then(Value::as_str)
+        .context("MiniMax response did not contain audio data")?;
+    decode_hex(hex_audio).context("MiniMax audio data was not valid hex")
+}
+
+/// Extract the `GroupID` claim from a MiniMax JWT API key without verifying
+/// the signature — the key is the credential itself, so verification adds
+/// nothing here.
+fn minimax_group_id(api_key: &str) -> Option<String> {
+    let payload = api_key.split('.').nth(1)?;
+    let bytes = decode_base64url(payload)?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    value
+        .get("GroupID")
+        .or_else(|| value.get("group_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        } as u32;
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buffer >> bits) as u8);
+        }
+    }
+    Some(bytes)
+}
+
+fn decode_hex(input: &str) -> Option<Vec<u8>> {
+    if !input.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..input.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&input[index..index + 2], 16).ok())
+        .collect()
+}
+
 fn openai_speech_to_text(
     client: &Client,
     model: &ModelConfig,
@@ -1276,6 +1386,31 @@ mod tests {
     #[test]
     fn strips_thinking_blocks() {
         assert_eq!(strip_thinking("<think>hidden</think>answer"), "answer");
+    }
+
+    #[test]
+    fn minimax_group_id_reads_jwt_payload() {
+        // Payload {"GroupID":"g-123"} base64url-encoded, wrapped in a dummy JWT.
+        let payload = "eyJHcm91cElEIjoiZy0xMjMifQ";
+        let key = format!("header.{payload}.signature");
+        assert_eq!(minimax_group_id(&key), Some("g-123".to_string()));
+        assert_eq!(minimax_group_id("not-a-jwt"), None);
+        assert_eq!(minimax_group_id("a.!!!.c"), None);
+    }
+
+    #[test]
+    fn decode_hex_roundtrip() {
+        assert_eq!(decode_hex("ff00ab"), Some(vec![0xff, 0x00, 0xab]));
+        assert_eq!(decode_hex("abc"), None);
+        assert_eq!(decode_hex("zz"), None);
+        assert_eq!(decode_hex(""), Some(vec![]));
+    }
+
+    #[test]
+    fn decode_base64url_handles_unpadded() {
+        // "hi" is aGk= in standard base64; JWT payloads drop the padding.
+        assert_eq!(decode_base64url("aGk"), Some(b"hi".to_vec()));
+        assert_eq!(decode_base64url("aGk="), Some(b"hi".to_vec()));
     }
 
     #[test]

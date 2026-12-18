@@ -1,5 +1,6 @@
 use crate::ai;
 use crate::citations::{CitationTarget, citation_key, extract_citations, resolve_citation};
+use crate::discovery;
 use crate::import::{chunk_text, extract_file, fetch_url, truncate_chars};
 use crate::model::{
     ChatMessage, ChatSession, Credential, EpisodeProfile, EpisodeStatus, Id, ModelConfig,
@@ -70,6 +71,10 @@ enum BackgroundEvent {
         episode_id: Id,
         path: String,
         result: Result<(), String>,
+    },
+    ModelDiscovery {
+        credential_name: String,
+        result: Result<Vec<(String, String, crate::model::ModelType)>, String>,
     },
 }
 
@@ -460,6 +465,57 @@ impl OpenNotebookApp {
                         }
                     }
                 }
+                BackgroundEvent::ModelDiscovery {
+                    credential_name,
+                    result,
+                } => match result {
+                    Ok(discovered) => {
+                        let mut added = 0usize;
+                        for (model_name, _provider_label, model_type) in discovered {
+                            let provider = self
+                                .store
+                                .data
+                                .credentials
+                                .values()
+                                .find(|credential| credential.name == credential_name)
+                                .map(|credential| credential.provider);
+                            let credential_id = self
+                                .store
+                                .data
+                                .credentials
+                                .values()
+                                .find(|credential| credential.name == credential_name)
+                                .map(|credential| credential.id.clone());
+                            let Some(provider) = provider else { continue };
+                            let exists = self.store.data.models.values().any(|model| {
+                                model.provider == provider
+                                    && model.model == model_name
+                                    && model.model_type == model_type
+                            });
+                            if exists {
+                                continue;
+                            }
+                            let config = crate::model::ModelConfig::new(
+                                format!("{provider} {model_name}", provider = provider.label()),
+                                provider,
+                                model_name,
+                                model_type,
+                                credential_id,
+                            );
+                            self.set_default_model_if_missing(&config);
+                            self.store.data.models.insert(config.id.clone(), config);
+                            added += 1;
+                        }
+                        if added > 0 {
+                            self.save(format!("Discovered {added} new model(s)"));
+                        } else {
+                            self.status = "No new models discovered".to_string();
+                        }
+                    }
+                    Err(error) => {
+                        self.status = format!("Model discovery failed: {error}");
+                    }
+                },
             }
         }
     }
@@ -1932,6 +1988,9 @@ impl OpenNotebookApp {
                         "not stored"
                     }
                 ));
+                if ui.button("Discover models").clicked() {
+                    self.start_model_discovery(ui.ctx(), credential.clone());
+                }
                 if ui.button("Delete").clicked() {
                     let in_use = self
                         .store
@@ -2361,8 +2420,8 @@ impl OpenNotebookApp {
         ui.label("Export/import copies content and settings, but not API keys: those remain in each machine's operating-system keyring.");
         ui.separator();
         ui.heading("Migration status");
-        ui.label("Implemented now: notebooks, sources, notes, insights, transformations, streaming chat with citations, model/credential configuration, notebook-scoped lexical and vector search, PDF/DOCX/EPUB/text/URL/YouTube/audio ingestion, Azure OpenAI deployments, Vertex AI service-account OAuth, speaker/episode profiles, two-stage podcast generation with multi-speaker audio, per-chat model overrides, insight-to-note actions, automatic background embedding with rebuild modes, retry classification for provider errors, cascading delete/rename operations, automatic transformations on ingestion, per-speaker voice models, failed-episode retry, legacy SurrealDB dump import, and SQLite chat checkpoint import.");
-        ui.label("Not yet implemented: specialized provider-specific features, exact upstream background job queue semantics, content extraction engines (Docling), i18n, and the original Next.js UI information architecture.");
+        ui.label("Implemented now: notebooks, sources, notes, insights, transformations, streaming chat with citations, model/credential configuration, notebook-scoped lexical and vector search, PDF/DOCX/EPUB/text/URL/YouTube/audio ingestion, Azure OpenAI deployments, Vertex AI service-account OAuth, speaker/episode profiles, two-stage podcast generation with multi-speaker audio, per-chat model overrides, insight-to-note actions, automatic background embedding with rebuild modes, retry classification for provider errors, cascading delete/rename operations, automatic transformations on ingestion, per-speaker voice models, failed-episode retry, provider model discovery with automatic registration, MiniMax native speech synthesis, legacy SurrealDB dump import, and SQLite chat checkpoint import.");
+        ui.label("Not yet implemented: exact upstream background job queue semantics, content extraction engines (Docling), i18n, and the original Next.js UI information architecture.");
     }
 
     fn model_default_picker(&mut self, ui: &mut egui::Ui, label: &str, model_type: ModelType) {
@@ -2595,6 +2654,87 @@ impl OpenNotebookApp {
                 });
             },
         );
+    }
+
+    /// Set a freshly registered model as the workspace default for its type
+    /// when no default is configured yet, mirroring upstream's discovery
+    /// auto-registration behavior.
+    fn set_default_model_if_missing(&mut self, model: &ModelConfig) {
+        let settings = &mut self.store.data.settings;
+        match model.model_type {
+            ModelType::Chat if settings.default_chat_model.is_none() => {
+                settings.default_chat_model = Some(model.id.clone());
+            }
+            ModelType::Transformation if settings.default_transformation_model.is_none() => {
+                settings.default_transformation_model = Some(model.id.clone());
+            }
+            ModelType::Embedding if settings.default_embedding_model.is_none() => {
+                settings.default_embedding_model = Some(model.id.clone());
+            }
+            ModelType::TextToSpeech if settings.default_text_to_speech_model.is_none() => {
+                settings.default_text_to_speech_model = Some(model.id.clone());
+            }
+            ModelType::SpeechToText if settings.default_speech_to_text_model.is_none() => {
+                settings.default_speech_to_text_model = Some(model.id.clone());
+            }
+            _ => {}
+        }
+    }
+
+    /// Fetch the provider's model catalog in the background and register any
+    /// models that are not already configured, mirroring upstream's model
+    /// discovery endpoint.
+    fn start_model_discovery(&mut self, ctx: &Context, credential: Credential) {
+        let credential_name = credential.name.clone();
+        let provider = credential.provider;
+        let base_url = if credential.base_url.trim().is_empty() {
+            provider.default_base_url().to_string()
+        } else {
+            credential.base_url.clone()
+        };
+        let api_key = match ai::get_api_key(&credential.id) {
+            Ok(Some(key)) => key,
+            _ if matches!(
+                provider,
+                crate::model::ProviderKind::Ollama | crate::model::ProviderKind::Omlx
+            ) =>
+            {
+                String::new()
+            }
+            _ => {
+                self.status = format!("No API key stored for {credential_name}");
+                return;
+            }
+        };
+        let existing: std::collections::HashSet<(String, String)> = self
+            .store
+            .data
+            .models
+            .values()
+            .filter(|model| model.provider == provider)
+            .map(|model| (model.model.clone(), model.model_type.label().to_string()))
+            .collect();
+        self.spawn_with_context(
+            ctx,
+            format!("discovering {credential_name} models"),
+            move |tx| {
+                let result = discovery::discover_models(provider, &base_url, &api_key)
+                    .map_err(|error| format!("{error:#}"))
+                    .map(|discovered| {
+                        discovered
+                            .into_iter()
+                            .map(|model| {
+                                (model.name, provider.label().to_string(), model.model_type)
+                            })
+                            .collect()
+                    });
+                let _ = tx.send(BackgroundEvent::ModelDiscovery {
+                    credential_name,
+                    result,
+                });
+            },
+        );
+        let _ = existing; // filtering happens in the event handler, which owns the store
     }
 
     fn start_model_test(&mut self, ctx: &Context, model_id: Id) {

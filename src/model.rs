@@ -407,7 +407,12 @@ impl ProviderKind {
     pub fn supports_text_to_speech(&self) -> bool {
         matches!(
             self,
-            Self::OpenAi | Self::OpenAiCompatible | Self::Ppq | Self::ElevenLabs | Self::Deepgram
+            Self::OpenAi
+                | Self::OpenAiCompatible
+                | Self::Ppq
+                | Self::ElevenLabs
+                | Self::Deepgram
+                | Self::MiniMax
         )
     }
 
@@ -428,7 +433,7 @@ impl ProviderKind {
             ),
             Self::Voyage => Some("Voyage is embeddings-only."),
             Self::MiniMax => Some(
-                "MiniMax chat uses its OpenAI-compatible endpoint; dedicated MiniMax speech synthesis is not yet implemented.",
+                "MiniMax chat uses its OpenAI-compatible endpoint; speech synthesis uses the native t2a_v2 API with the group ID read from the JWT API key.",
             ),
             Self::ElevenLabs => Some("ElevenLabs is audio-only in this port."),
             Self::Deepgram => Some("Deepgram is audio-only in this port."),
