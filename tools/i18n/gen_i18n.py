@@ -835,7 +835,7 @@ PL = {
 from ru_table import RU
 from bn_table import BN
 import json as _json
-_cjk = _json.load(open('cjk_tables.json', encoding='utf-8'))
+_cjk = _json.load(open(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'cjk_tables.json'), encoding='utf-8'))
 
 TABLES = {
     "bn-IN": BN,

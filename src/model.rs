@@ -550,6 +550,8 @@ pub struct Settings {
     pub auto_embed: bool,
     #[serde(default = "default_language")]
     pub language: String,
+    #[serde(default)]
+    pub large_context_model: Option<Id>,
 }
 
 fn default_language() -> String {
@@ -574,6 +576,7 @@ impl Default for Settings {
             context_token_budget: 24_000,
             auto_embed: true,
             language: default_language(),
+            large_context_model: None,
         }
     }
 }
@@ -614,6 +617,8 @@ pub struct EpisodeProfile {
     pub prompt: String,
     #[serde(default = "default_num_segments")]
     pub num_segments: usize,
+    #[serde(default)]
+    pub language: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -637,6 +642,7 @@ impl EpisodeProfile {
             speaker_profile_ids,
             prompt,
             num_segments: default_num_segments(),
+            language: None,
             created_at: timestamp,
             updated_at: timestamp,
         }

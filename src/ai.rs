@@ -154,7 +154,7 @@ pub fn chat_completion_stream<F>(
     on_delta: &mut F,
 ) -> Result<String>
 where
-    F: FnMut(&str),
+    F: FnMut(&str) -> bool,
 {
     let client = http_client()?;
     if model.provider == ProviderKind::Cohere {
@@ -338,7 +338,7 @@ fn openai_compatible_chat_stream<F>(
     on_delta: &mut F,
 ) -> Result<String>
 where
-    F: FnMut(&str),
+    F: FnMut(&str) -> bool,
 {
     let url = openai_operation_url(model, credential, "chat/completions")?;
     let mut body = json!({
@@ -355,6 +355,7 @@ where
         .context("streaming chat request failed")?;
     let response = ensure_success(response, "streaming chat")?;
     let mut output = String::new();
+    let mut stopped = false;
     for line in BufReader::new(response).lines() {
         let line = line.context("failed while reading streaming chat response")?;
         let Some(data) = line.strip_prefix("data:") else {
@@ -366,10 +367,13 @@ where
         }
         if let Some(delta) = parse_openai_stream_data(data) {
             output.push_str(&delta);
-            on_delta(&delta);
+            if !on_delta(&delta) {
+                stopped = true;
+                break;
+            }
         }
     }
-    if output.is_empty() {
+    if output.is_empty() && !stopped {
         Err(anyhow!(
             "streaming chat completed without content; the endpoint may not support SSE streaming"
         ))
@@ -431,7 +435,7 @@ fn anthropic_chat_stream<F>(
     on_delta: &mut F,
 ) -> Result<String>
 where
-    F: FnMut(&str),
+    F: FnMut(&str) -> bool,
 {
     let (system, anthropic_messages) = anthropic_messages(messages);
     let mut body = json!({
@@ -458,6 +462,7 @@ where
         .context("Anthropic streaming request failed")?;
     let response = ensure_success(response, "Anthropic streaming chat")?;
     let mut output = String::new();
+    let mut stopped = false;
     for line in BufReader::new(response).lines() {
         let line = line.context("failed while reading Anthropic stream")?;
         let Some(data) = line.strip_prefix("data:") else {
@@ -465,10 +470,13 @@ where
         };
         if let Some(delta) = parse_anthropic_stream_data(data.trim()) {
             output.push_str(&delta);
-            on_delta(&delta);
+            if !on_delta(&delta) {
+                stopped = true;
+                break;
+            }
         }
     }
-    if output.is_empty() {
+    if output.is_empty() && !stopped {
         Err(anyhow!("Anthropic stream completed without text content"))
     } else {
         Ok(strip_thinking(&output))
@@ -521,7 +529,7 @@ fn cohere_chat_stream<F>(
     on_delta: &mut F,
 ) -> Result<String>
 where
-    F: FnMut(&str),
+    F: FnMut(&str) -> bool,
 {
     let body = json!({
         "model": model.model,
@@ -539,6 +547,7 @@ where
     .context("Cohere streaming chat request failed")?;
     let response = ensure_success(response, "Cohere streaming chat")?;
     let mut output = String::new();
+    let mut stopped = false;
     for line in BufReader::new(response).lines() {
         let line = line.context("failed while reading Cohere stream")?;
         let Some(data) = line.strip_prefix("data:") else {
@@ -546,10 +555,13 @@ where
         };
         if let Some(delta) = parse_cohere_stream_data(data.trim()) {
             output.push_str(&delta);
-            on_delta(&delta);
+            if !on_delta(&delta) {
+                stopped = true;
+                break;
+            }
         }
     }
-    if output.is_empty() {
+    if output.is_empty() && !stopped {
         Err(anyhow!("Cohere stream completed without text content"))
     } else {
         Ok(strip_thinking(&output))
@@ -625,7 +637,7 @@ fn ollama_chat_stream<F>(
     on_delta: &mut F,
 ) -> Result<String>
 where
-    F: FnMut(&str),
+    F: FnMut(&str) -> bool,
 {
     let url = format!("{}/api/chat", base_url(model, credential));
     let body = json!({
@@ -640,6 +652,7 @@ where
         .context("Ollama streaming chat request failed")?;
     let response = ensure_success(response, "Ollama streaming chat")?;
     let mut output = String::new();
+    let mut stopped = false;
     for line in BufReader::new(response).lines() {
         let line = line.context("failed while reading Ollama stream")?;
         if line.trim().is_empty() {
@@ -648,13 +661,16 @@ where
         let value: Value = serde_json::from_str(&line).context("invalid Ollama stream JSON")?;
         if let Some(delta) = value.pointer("/message/content").and_then(Value::as_str) {
             output.push_str(delta);
-            on_delta(delta);
+            if !on_delta(delta) {
+                stopped = true;
+                break;
+            }
         }
         if value.get("done").and_then(Value::as_bool) == Some(true) {
             break;
         }
     }
-    if output.is_empty() {
+    if output.is_empty() && !stopped {
         Err(anyhow!("Ollama stream completed without content"))
     } else {
         Ok(strip_thinking(&output))

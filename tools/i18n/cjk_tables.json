@@ -1,8 +1,10 @@
 {
  "zh-CN": {
   "API key": "API 密钥",
+  "Add anyway": "仍然添加",
   "Add speaker": "添加发言人",
   "Base URL": "基础 URL",
+  "Cancel": "取消",
   "Chat": "聊天",
   "Default": "默认",
   "Delete": "删除",
@@ -28,19 +30,21 @@
   "Settings": "设置",
   "Source": "来源",
   "Speaker profiles": "发言人配置",
+  "Stop": "停止",
   "Test": "测试",
   "Title": "标题",
   "Transformation": "转换",
   "Transformations": "转换",
   "Type": "类型",
   "URL": "URL",
-  "Vector search": "向量搜索",
-  "Language": "语言"
+  "Vector search": "向量搜索"
  },
  "zh-TW": {
   "API key": "API 密鑰",
+  "Add anyway": "仍要新增",
   "Add speaker": "新增發言人",
   "Base URL": "基礎 URL",
+  "Cancel": "取消",
   "Chat": "聊天",
   "Default": "預設",
   "Delete": "刪除",
@@ -66,19 +70,21 @@
   "Settings": "設定",
   "Source": "來源",
   "Speaker profiles": "發言人簡介",
+  "Stop": "停止",
   "Test": "測試",
   "Title": "標題",
   "Transformation": "轉換",
   "Transformations": "轉換",
   "Type": "類型",
   "URL": "URL",
-  "Vector search": "向量搜尋",
-  "Language": "語言"
+  "Vector search": "向量搜尋"
  },
  "ja-JP": {
   "API key": "APIキー",
+  "Add anyway": "それでも追加",
   "Add speaker": "スピーカーを追加",
   "Base URL": "ベースURL",
+  "Cancel": "キャンセル",
   "Chat": "チャット",
   "Default": "デフォルト",
   "Delete": "削除",
@@ -104,13 +110,13 @@
   "Settings": "設定",
   "Source": "ソース",
   "Speaker profiles": "スピーカープロファイル",
+  "Stop": "停止",
   "Test": "テスト",
   "Title": "タイトル",
   "Transformation": "変換",
   "Transformations": "変換",
   "Type": "種類",
   "URL": "URL",
-  "Vector search": "ベクトル検索",
-  "Language": "言語"
+  "Vector search": "ベクトル検索"
  }
 }

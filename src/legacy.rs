@@ -526,6 +526,8 @@ fn import_episode_profiles(
             }),
         );
         item.id = id.clone();
+        item.language = text(row, "language")
+            .filter(|language| !language.trim().is_empty() && !language.eq_ignore_ascii_case("en"));
         timestamps(row, &mut item.created_at, &mut item.updated_at);
         workspace.episode_profiles.insert(id, item);
         summary.episode_profiles += 1;

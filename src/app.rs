@@ -144,6 +144,7 @@ pub struct OpenNotebookApp {
     confirm_workspace_import: bool,
     chat_input: String,
     streaming_chats: BTreeMap<Id, String>,
+    chat_cancel: BTreeMap<Id, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     transformation_name: String,
     transformation_title: String,
     transformation_description: String,
@@ -164,6 +165,8 @@ pub struct OpenNotebookApp {
     episode_profile_description: String,
     episode_profile_prompt: String,
     episode_profile_num_segments: usize,
+    episode_profile_language: String,
+    pending_duplicates: Vec<(Source, Vec<String>)>,
     episode_title: String,
     rebuild_mode: RebuildMode,
     rename_notebook_name: String,
@@ -201,6 +204,7 @@ impl OpenNotebookApp {
             confirm_workspace_import: false,
             chat_input: String::new(),
             streaming_chats: BTreeMap::new(),
+            chat_cancel: BTreeMap::new(),
             transformation_name: String::new(),
             transformation_title: String::new(),
             transformation_description: String::new(),
@@ -221,6 +225,8 @@ impl OpenNotebookApp {
             episode_profile_description: String::new(),
             episode_profile_prompt: String::new(),
             episode_profile_num_segments: 5,
+            episode_profile_language: String::new(),
+            pending_duplicates: Vec::new(),
             episode_title: String::new(),
             rebuild_mode: RebuildMode::Missing,
             rename_notebook_name: String::new(),
@@ -254,39 +260,45 @@ impl OpenNotebookApp {
                         .or_default()
                         .push_str(&delta);
                 }
-                BackgroundEvent::Chat { session_id, result } => match result {
-                    Ok(content) => {
-                        self.streaming_chats.remove(&session_id);
-                        if let Some(session) = self.store.data.chat_sessions.get_mut(&session_id) {
-                            session
-                                .messages
-                                .push(ChatMessage::new("assistant", content));
-                            session.updated_at = now();
-                        }
-                        self.save("Chat response received");
-                    }
-                    Err(error) => {
-                        if let Some(partial) = self.streaming_chats.remove(&session_id)
-                            && !partial.trim().is_empty()
-                        {
-                            if let Some(session) =
-                                self.store.data.chat_sessions.get_mut(&session_id)
+                BackgroundEvent::Chat { session_id, result } => {
+                    self.chat_cancel.remove(&session_id);
+                    match result {
+                        Ok(content) => {
+                            self.streaming_chats.remove(&session_id);
+                            if !content.trim().is_empty()
+                                && let Some(session) =
+                                    self.store.data.chat_sessions.get_mut(&session_id)
                             {
-                                session.messages.push(ChatMessage::new(
-                                    "assistant",
-                                    format!(
-                                        "{partial}
-
-[Generation interrupted: {error}]"
-                                    ),
-                                ));
+                                session
+                                    .messages
+                                    .push(ChatMessage::new("assistant", content));
                                 session.updated_at = now();
                             }
-                            let _ = self.store.save();
+                            self.save("Chat response received");
                         }
-                        self.status = format!("Chat failed: {error}");
+                        Err(error) => {
+                            if let Some(partial) = self.streaming_chats.remove(&session_id)
+                                && !partial.trim().is_empty()
+                            {
+                                if let Some(session) =
+                                    self.store.data.chat_sessions.get_mut(&session_id)
+                                {
+                                    session.messages.push(ChatMessage::new(
+                                        "assistant",
+                                        format!(
+                                            "{partial}
+
+[Generation interrupted: {error}]"
+                                        ),
+                                    ));
+                                    session.updated_at = now();
+                                }
+                                let _ = self.store.save();
+                            }
+                            self.status = format!("Chat failed: {error}");
+                        }
                     }
-                },
+                }
                 BackgroundEvent::UrlImport {
                     notebook_id,
                     url,
@@ -302,12 +314,7 @@ impl OpenNotebookApp {
                             }),
                             notebook_id,
                         );
-                        self.selected_source = Some(source.id.clone());
-                        let source_id = source.id.clone();
-                        self.store.data.sources.insert(source.id.clone(), source);
-                        self.save("URL imported");
-                        self.auto_embed_item(ctx, AutoEmbedItem::Source(source_id.clone()));
-                        self.auto_transform_source(ctx, source_id);
+                        self.insert_source_or_flag_duplicate_with(ctx, source, "URL imported");
                     }
                     Err(error) => self.status = format!("URL import failed: {error}"),
                 },
@@ -331,12 +338,11 @@ impl OpenNotebookApp {
                             }),
                             notebook_id,
                         );
-                        self.selected_source = Some(source.id.clone());
-                        let source_id = source.id.clone();
-                        self.store.data.sources.insert(source.id.clone(), source);
-                        self.save("Audio transcribed and imported");
-                        self.auto_embed_item(ctx, AutoEmbedItem::Source(source_id.clone()));
-                        self.auto_transform_source(ctx, source_id);
+                        self.insert_source_or_flag_duplicate_with(
+                            ctx,
+                            source,
+                            "Audio transcribed and imported",
+                        );
                     }
                     Err(error) => self.status = format!("Audio transcription failed: {error}"),
                 },
@@ -559,6 +565,37 @@ impl OpenNotebookApp {
             .and_then(|credential_id| self.store.data.credentials.get(credential_id))
             .cloned();
         Some((model, credential))
+    }
+
+    /// Rough token estimate mirroring upstream's `token_count` closely enough
+    /// for the 105,000-token large-context threshold: English text averages
+    /// about four characters per token.
+    fn estimate_tokens(text: &str) -> usize {
+        text.chars().count() / 4
+    }
+
+    /// Pick the model for a language task the way upstream's
+    /// `provision_langchain_model` does: content over 105,000 tokens upgrades
+    /// to the configured large-context model ahead of any explicit override,
+    /// then the explicit override, then the workspace default.
+    fn provisioned_model(
+        &self,
+        content: &str,
+        explicit: Option<(ModelConfig, Option<Credential>)>,
+        model_type: ModelType,
+    ) -> Option<(ModelConfig, Option<Credential>)> {
+        if Self::estimate_tokens(content) > 105_000
+            && let Some(id) = self.store.data.settings.large_context_model.as_ref()
+            && let Some(model) = self.store.data.models.get(id).cloned()
+        {
+            let credential = model
+                .credential_id
+                .as_ref()
+                .and_then(|credential_id| self.store.data.credentials.get(credential_id))
+                .cloned();
+            return Some((model, credential));
+        }
+        explicit.or_else(|| self.selected_model(model_type))
     }
 
     fn model_override_pair(
@@ -855,6 +892,39 @@ impl OpenNotebookApp {
             return;
         };
 
+        // Duplicate-source confirmations, mirroring upstream's warning dialog:
+        // the add never blocks silently — the user picks "add anyway" or cancel.
+        if !self.pending_duplicates.is_empty() {
+            let pending = std::mem::take(&mut self.pending_duplicates);
+            let mut keep = Vec::new();
+            for (source, duplicates) in pending {
+                let mut decision: Option<bool> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        Color32::from_rgb(220, 170, 60),
+                        format!(
+                            "Possible duplicate: \"{}\" looks like {}",
+                            source.title,
+                            duplicates.join(", ")
+                        ),
+                    );
+                    if ui.button(tr(self.lang(), "Add anyway")).clicked() {
+                        decision = Some(true);
+                    }
+                    if ui.button(tr(self.lang(), "Cancel")).clicked() {
+                        decision = Some(false);
+                    }
+                });
+                match decision {
+                    Some(true) => self.insert_source(ui.ctx(), source, "Source added"),
+                    Some(false) => self.status = "Duplicate source dismissed".to_string(),
+                    None => keep.push((source, duplicates)),
+                }
+            }
+            self.pending_duplicates = keep;
+            ui.separator();
+        }
+
         ui.horizontal(|ui| {
             ui.heading(&notebook.name);
             ui.add(
@@ -926,14 +996,9 @@ impl OpenNotebookApp {
                             }),
                             Some(notebook_id.clone()),
                         );
-                        self.selected_source = Some(source.id.clone());
-                        let source_id = source.id.clone();
-                        self.store.data.sources.insert(source.id.clone(), source);
+                        self.insert_source_or_flag_duplicate(ui.ctx(), source);
                         self.source_title.clear();
                         self.source_text.clear();
-                        self.save("Source added");
-                        self.auto_embed_item(ui.ctx(), AutoEmbedItem::Source(source_id.clone()));
-                        self.auto_transform_source(ui.ctx(), source_id);
                     }
                     if ui.button(tr(self.lang(), "Choose file")).clicked()
                         && let Some(path) = rfd::FileDialog::new()
@@ -983,16 +1048,12 @@ impl OpenNotebookApp {
                                         }),
                                         Some(notebook_id.clone()),
                                     );
-                                    self.selected_source = Some(source.id.clone());
-                                    let source_id = source.id.clone();
-                                    self.store.data.sources.insert(source.id.clone(), source);
-                                    self.source_file_path.clear();
-                                    self.save("File imported");
-                                    self.auto_embed_item(
+                                    self.insert_source_or_flag_duplicate_with(
                                         ui.ctx(),
-                                        AutoEmbedItem::Source(source_id.clone()),
+                                        source,
+                                        "File imported",
                                     );
-                                    self.auto_transform_source(ui.ctx(), source_id);
+                                    self.source_file_path.clear();
                                 }
                                 Err(error) => {
                                     self.status = format!("File import failed: {error:#}")
@@ -1542,21 +1603,32 @@ impl OpenNotebookApp {
                 .desired_rows(3)
                 .desired_width(f32::INFINITY),
         );
-        let is_streaming = self.streaming_chats.contains_key(&session_id);
-        if ui
-            .add_enabled(!is_streaming, egui::Button::new("Send"))
-            .clicked()
-            && !self.chat_input.trim().is_empty()
-        {
-            let content = self.chat_input.trim().to_string();
-            self.chat_input.clear();
-            if let Some(session) = self.store.data.chat_sessions.get_mut(&session_id) {
-                session.messages.push(ChatMessage::new("user", content));
-                session.updated_at = now();
+        // The cancel flag exists from job spawn until the final event, so it
+        // also covers the wait for the first token.
+        let is_streaming = self.chat_cancel.contains_key(&session_id);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!is_streaming, egui::Button::new("Send"))
+                .clicked()
+                && !self.chat_input.trim().is_empty()
+            {
+                let content = self.chat_input.trim().to_string();
+                self.chat_input.clear();
+                if let Some(session) = self.store.data.chat_sessions.get_mut(&session_id) {
+                    session.messages.push(ChatMessage::new("user", content));
+                    session.updated_at = now();
+                }
+                self.save("Message added");
+                self.start_chat_completion(ui.ctx(), session_id.clone());
             }
-            self.save("Message added");
-            self.start_chat_completion(ui.ctx(), session_id);
-        }
+            // Mirroring upstream: stopping keeps the partial answer in the turn.
+            if is_streaming
+                && ui.button(tr(self.lang(), "Stop")).clicked()
+                && let Some(flag) = self.chat_cancel.get(&session_id)
+            {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
     }
 
     fn render_transformations_tab(&mut self, ui: &mut egui::Ui) {
@@ -2206,6 +2278,12 @@ impl OpenNotebookApp {
         ui.horizontal(|ui| {
             ui.label(tr(self.lang(), "Segments"));
             ui.add(egui::DragValue::new(&mut self.episode_profile_num_segments).range(1..=20));
+            ui.label(tr(self.lang(), "Language"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.episode_profile_language)
+                    .hint_text("en")
+                    .desired_width(80.0),
+            );
         });
         if ui.button(tr(self.lang(), "Add episode profile")).clicked()
             && !self.episode_profile_name.trim().is_empty()
@@ -2225,6 +2303,12 @@ impl OpenNotebookApp {
                 self.episode_profile_prompt.trim().to_string(),
             );
             profile.num_segments = self.episode_profile_num_segments.clamp(1, 20);
+            let language = self.episode_profile_language.trim();
+            profile.language = if language.is_empty() || language == "en" {
+                None
+            } else {
+                Some(language.to_string())
+            };
             self.store
                 .data
                 .episode_profiles
@@ -2232,6 +2316,7 @@ impl OpenNotebookApp {
             self.episode_profile_name.clear();
             self.episode_profile_description.clear();
             self.episode_profile_prompt.clear();
+            self.episode_profile_language.clear();
             self.save("Episode profile saved");
         }
         ui.separator();
@@ -2374,6 +2459,53 @@ impl OpenNotebookApp {
         self.model_default_picker(ui, "Embedding", ModelType::Embedding);
         self.model_default_picker(ui, "Text to speech", ModelType::TextToSpeech);
         self.model_default_picker(ui, "Speech to text", ModelType::SpeechToText);
+        // Large-context upgrades apply to content over 105,000 tokens,
+        // mirroring upstream's provision_langchain_model precedence.
+        let large_current = self.store.data.settings.large_context_model.clone();
+        let large_label = large_current
+            .as_ref()
+            .and_then(|id| self.store.data.models.get(id))
+            .map(|model| model.name.clone())
+            .unwrap_or_else(|| tr(self.lang(), "None").to_string());
+        ui.horizontal(|ui| {
+            ui.label(tr(self.lang(), "Large context model"));
+            egui::ComboBox::from_id_salt("default-large-context")
+                .selected_text(large_label)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(large_current.is_none(), tr(self.lang(), "None"))
+                        .clicked()
+                    {
+                        self.store.data.settings.large_context_model = None;
+                        self.save("Large context model cleared");
+                    }
+                    let models = self
+                        .store
+                        .data
+                        .models
+                        .values()
+                        .filter(|model| {
+                            matches!(
+                                model.model_type,
+                                ModelType::Chat | ModelType::Transformation
+                            )
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    for model in models {
+                        if ui
+                            .selectable_label(
+                                large_current.as_ref() == Some(&model.id),
+                                &model.name,
+                            )
+                            .clicked()
+                        {
+                            self.store.data.settings.large_context_model = Some(model.id.clone());
+                            self.save("Large context model updated");
+                        }
+                    }
+                });
+        });
         ui.separator();
         ui.heading(tr(self.lang(), "Workspace transfer"));
         ui.horizontal(|ui| {
@@ -2489,7 +2621,7 @@ impl OpenNotebookApp {
         ui.label(tr(self.lang(), "Export/import copies content and settings, but not API keys: those remain in each machine's operating-system keyring."));
         ui.separator();
         ui.heading(tr(self.lang(), "Migration status"));
-        ui.label(tr(self.lang(), "Implemented now: notebooks, sources, notes, insights, transformations, streaming chat with citations, model/credential configuration, notebook-scoped lexical and vector search, PDF/DOCX/EPUB/text/URL/YouTube/audio ingestion, Azure OpenAI deployments, Vertex AI service-account OAuth, speaker/episode profiles, two-stage podcast generation with multi-speaker audio, per-chat model overrides, insight-to-note actions, automatic background embedding with rebuild modes, retry classification for provider errors, cascading delete/rename operations, automatic transformations on ingestion, per-speaker voice models, failed-episode retry, provider model discovery with automatic registration, MiniMax native speech synthesis, interface internationalization in the upstream locale set, legacy SurrealDB dump import, and SQLite chat checkpoint import."));
+        ui.label(tr(self.lang(), "Implemented now: notebooks, sources, notes, insights, transformations, streaming chat with citations, model/credential configuration, notebook-scoped lexical and vector search, PDF/DOCX/EPUB/text/URL/YouTube/audio ingestion, Azure OpenAI deployments, Vertex AI service-account OAuth, speaker/episode profiles, two-stage podcast generation with multi-speaker audio, per-chat model overrides, insight-to-note actions, automatic background embedding with rebuild modes, retry classification for provider errors, cascading delete/rename operations, automatic transformations on ingestion, per-speaker voice models, failed-episode retry, provider model discovery with automatic registration, MiniMax native speech synthesis, interface internationalization in the upstream locale set, automatic large-context model upgrades for long content, podcast output-language directives, duplicate-source warnings with confirm-or-cancel choice, streaming chat stop that keeps partial answers, legacy SurrealDB dump import, and SQLite chat checkpoint import."));
         ui.label(tr(self.lang(), "Not yet implemented: exact upstream background job queue semantics, content extraction engines (Docling), and the original Next.js UI information architecture. CJK interface translations cover shared vocabulary, with English fallback elsewhere."));
     }
 
@@ -2602,13 +2734,6 @@ impl OpenNotebookApp {
         let Some(session) = self.store.data.chat_sessions.get(&session_id).cloned() else {
             return;
         };
-        let Some((model, credential)) = self
-            .model_override_pair(session.model_id.as_ref(), ModelType::Chat)
-            .or_else(|| self.selected_model(ModelType::Chat))
-        else {
-            self.status = "Configure a default chat model first".to_string();
-            return;
-        };
         let context = if let Some(source_id) = session.source_id.as_ref() {
             self.store
                 .data
@@ -2645,7 +2770,21 @@ impl OpenNotebookApp {
                 .iter()
                 .map(|message| (message.role.clone(), message.content.clone())),
         );
+        let total_content: String = messages
+            .iter()
+            .map(|(_, content)| content.as_str())
+            .collect();
+        let Some((model, credential)) = self.provisioned_model(
+            &total_content,
+            self.model_override_pair(session.model_id.as_ref(), ModelType::Chat),
+            ModelType::Chat,
+        ) else {
+            self.status = "Configure a default chat model first".to_string();
+            return;
+        };
         let repaint = ctx.clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.chat_cancel.insert(session_id.clone(), cancel.clone());
         self.spawn_with_context(ctx, "streaming chat completion", move |tx| {
             let delta_tx = tx.clone();
             let delta_session_id = session_id.clone();
@@ -2655,6 +2794,7 @@ impl OpenNotebookApp {
                     delta: delta.to_string(),
                 });
                 repaint.request_repaint();
+                !cancel.load(std::sync::atomic::Ordering::Relaxed)
             };
             let result = ai::chat_completion_stream(
                 &model,
@@ -2680,23 +2820,6 @@ impl OpenNotebookApp {
         let Some(source) = self.store.data.sources.get(&source_id).cloned() else {
             return;
         };
-        let model_pair = transformation
-            .model_id
-            .as_ref()
-            .and_then(|model_id| {
-                let override_model = self.store.data.models.get(model_id)?.clone();
-                let override_credential = override_model
-                    .credential_id
-                    .as_ref()
-                    .and_then(|id| self.store.data.credentials.get(id))
-                    .cloned();
-                Some((override_model, override_credential))
-            })
-            .or_else(|| self.selected_model(ModelType::Transformation));
-        let Some((model, credential)) = model_pair else {
-            self.status = "Configure a transformation or chat model first".to_string();
-            return;
-        };
         let messages = vec![
             ("system".to_string(), "You are a careful research transformation engine. Follow the user's transformation instructions exactly.".to_string()),
             (
@@ -2710,6 +2833,25 @@ impl OpenNotebookApp {
                 ),
             ),
         ];
+        let explicit = transformation.model_id.as_ref().and_then(|model_id| {
+            let override_model = self.store.data.models.get(model_id)?.clone();
+            let override_credential = override_model
+                .credential_id
+                .as_ref()
+                .and_then(|id| self.store.data.credentials.get(id))
+                .cloned();
+            Some((override_model, override_credential))
+        });
+        let total_content: String = messages
+            .iter()
+            .map(|(_, content)| content.as_str())
+            .collect();
+        let Some((model, credential)) =
+            self.provisioned_model(&total_content, explicit, ModelType::Transformation)
+        else {
+            self.status = "Configure a transformation or chat model first".to_string();
+            return;
+        };
         self.spawn_with_context(
             ctx,
             format!("running {}", transformation.title),
@@ -2821,6 +2963,117 @@ impl OpenNotebookApp {
                 .map_err(|error| format!("{error:#}"));
             let _ = tx.send(BackgroundEvent::TestModel { model_name, result });
         });
+    }
+
+    /// Normalize a link for duplicate comparison the way upstream's
+    /// duplicate-warning does: case-insensitive, ignoring the scheme, a
+    /// leading `www.`, trailing slashes, fragments, and tracking parameters.
+    fn normalize_link_for_duplicates(link: &str) -> String {
+        let mut trimmed = link.trim().to_lowercase();
+        for prefix in ["https://", "http://"] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                trimmed = rest.to_string();
+                break;
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("www.") {
+            trimmed = rest.to_string();
+        }
+        if let Some(index) = trimmed.find('#') {
+            trimmed.truncate(index);
+        }
+        const TRACKING_PARAMS: &[&str] = &[
+            "ref", "ref_src", "fbclid", "gclid", "dclid", "si", "feature", "igshid", "mc_cid",
+            "mc_eid",
+        ];
+        if let Some(query_start) = trimmed.find('?') {
+            let (base, query) = trimmed.split_at(query_start);
+            let filtered: Vec<&str> = query[1..]
+                .split('&')
+                .filter(|pair| {
+                    let key = pair.split('=').next().unwrap_or("");
+                    !key.starts_with("utm_") && !TRACKING_PARAMS.contains(&key)
+                })
+                .collect();
+            trimmed = if filtered.is_empty() {
+                base.to_string()
+            } else {
+                format!("{base}?{}", filtered.join("&"))
+            };
+        }
+        trimmed.trim_end_matches('/').to_string()
+    }
+
+    /// Find existing sources that look like the candidate, mirroring
+    /// upstream's duplicate-source warning: the same normalized link, the
+    /// same pasted text, or the same file name or title.
+    fn find_duplicate_sources(&self, candidate: &Source) -> Vec<String> {
+        let mut matches = Vec::new();
+        let candidate_link = candidate.asset.as_ref().and_then(|asset| {
+            (asset.kind != crate::model::AssetKind::Text)
+                .then(|| Self::normalize_link_for_duplicates(&asset.uri))
+        });
+        let candidate_text = candidate.full_text.trim();
+        let candidate_title = candidate.title.trim().to_lowercase();
+        for existing in self.store.data.sources.values() {
+            let same_link = candidate_link.as_ref().is_some_and(|link| {
+                !link.is_empty()
+                    && existing.asset.as_ref().is_some_and(|asset| {
+                        Self::normalize_link_for_duplicates(&asset.uri) == *link
+                    })
+            });
+            let same_text = !candidate_text.is_empty()
+                && candidate_text.len() > 40
+                && existing.full_text.trim() == candidate_text;
+            let same_title = !candidate_title.is_empty()
+                && existing.title.trim().to_lowercase() == candidate_title;
+            if same_link || same_text || same_title {
+                let reason = if same_link {
+                    "same link"
+                } else if same_text {
+                    "same text"
+                } else {
+                    "same name"
+                };
+                matches.push(format!("{} ({reason})", existing.title));
+            }
+        }
+        matches
+    }
+
+    /// Insert a freshly created source, or hold it for confirmation when it
+    /// duplicates an existing one — upstream never blocks the add silently.
+    fn insert_source_or_flag_duplicate(&mut self, ctx: &Context, source: Source) {
+        self.insert_source_or_flag_duplicate_with(ctx, source, "Source added");
+    }
+
+    fn insert_source_or_flag_duplicate_with(
+        &mut self,
+        ctx: &Context,
+        source: Source,
+        success_message: &str,
+    ) {
+        let duplicates = self.find_duplicate_sources(&source);
+        if duplicates.is_empty() {
+            self.insert_source(ctx, source, success_message);
+        } else {
+            self.status = format!(
+                "Possible duplicate of {} — confirm below",
+                duplicates.join(", ")
+            );
+            self.pending_duplicates.push((source, duplicates));
+        }
+    }
+
+    /// Insert a source and run the post-ingestion pipeline (selection,
+    /// auto-embedding, automatic transformations).
+    fn insert_source(&mut self, ctx: &Context, source: Source, success_message: &str) {
+        self.selected_source = Some(source.id.clone());
+        let source_id = source.id.clone();
+        self.store.data.sources.insert(source.id.clone(), source);
+        self.save(success_message);
+        self.auto_embed_item(ctx, AutoEmbedItem::Source(source_id.clone()));
+        self.auto_transform_source(ctx, source_id);
     }
 
     /// Embed a single source, note, or insight in the background when
@@ -3008,10 +3261,6 @@ impl OpenNotebookApp {
             self.status = "No search results are available to answer from".to_string();
             return;
         }
-        let Some((model, credential)) = self.selected_model(ModelType::Chat) else {
-            self.status = "Configure a default chat model first".to_string();
-            return;
-        };
         let query = self.search_query.clone();
         let context = build_search_context(
             &self.store.data,
@@ -3028,6 +3277,16 @@ impl OpenNotebookApp {
                 format!("Question: {query}\n\nSearch context:\n{context}"),
             ),
         ];
+        let total_content: String = messages
+            .iter()
+            .map(|(_, content)| content.as_str())
+            .collect();
+        let Some((model, credential)) =
+            self.provisioned_model(&total_content, None, ModelType::Chat)
+        else {
+            self.status = "Configure a default chat model first".to_string();
+            return;
+        };
         self.spawn_with_context(ctx, "answering search query", move |tx| {
             let result = ai::chat_completion(&model, credential.as_ref(), &messages)
                 .map_err(|error| format!("{error:#}"));
@@ -3087,13 +3346,10 @@ impl OpenNotebookApp {
         notebook_id: Id,
         profile_id: Option<Id>,
     ) {
-        let Some((model, credential)) = self.selected_model(ModelType::Chat) else {
-            self.status = "Configure a default chat model first".to_string();
-            return;
-        };
         let profile = profile_id
             .as_ref()
             .and_then(|id| self.store.data.episode_profiles.get(id));
+        let language = profile.and_then(|profile| profile.language.clone());
         let briefing = profile
             .map(|profile| profile.prompt.clone())
             .unwrap_or_else(|| "Create a concise two-speaker podcast script.".to_string());
@@ -3134,6 +3390,11 @@ impl OpenNotebookApp {
             self.store.data.settings.context_token_budget,
         );
         let context = truncate_chars(&context, self.store.data.settings.context_token_budget);
+        let Some((model, credential)) = self.provisioned_model(&context, None, ModelType::Chat)
+        else {
+            self.status = "Configure a default chat model first".to_string();
+            return;
+        };
         self.spawn_with_context(ctx, "generating podcast script", move |tx| {
             let result = crate::podcast::generate_episode_script(
                 &model,
@@ -3142,6 +3403,7 @@ impl OpenNotebookApp {
                 &context,
                 &speakers,
                 num_segments,
+                language.as_deref(),
             )
             .map_err(|error| format!("{error:#}"));
             let _ = tx.send(BackgroundEvent::PodcastScript { episode_id, result });
@@ -3445,4 +3707,27 @@ fn build_notebook_context(workspace: &Workspace, notebook_id: &Id, budget_chars:
         ));
     }
     truncate_chars(&sections.join("\n\n"), budget_chars)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OpenNotebookApp;
+
+    #[test]
+    fn duplicate_link_normalization_strips_scheme_www_tracking_and_fragments() {
+        assert_eq!(
+            OpenNotebookApp::normalize_link_for_duplicates(
+                "https://www.Example.com/article?utm_source=newsletter&ref=homepage#comments"
+            ),
+            "example.com/article"
+        );
+        assert_eq!(
+            OpenNotebookApp::normalize_link_for_duplicates("http://example.com/article?page=2"),
+            "example.com/article?page=2"
+        );
+        assert_eq!(
+            OpenNotebookApp::normalize_link_for_duplicates("https://youtu.be/abc?si=track"),
+            "youtu.be/abc"
+        );
+    }
 }

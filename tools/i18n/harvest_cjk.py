@@ -5,6 +5,7 @@ then map the Rust UI's English strings to upstream keys by exact English value
 match, and harvest the same key path in each target locale.
 """
 import json
+import os as _os
 import re
 
 def parse_ts_locale(path):
@@ -40,7 +41,7 @@ en = parse_ts_locale('frontend/src/lib/locales/en-US/index.ts')
 print('en keys:', len(en))
 en_by_value = reverse_index(en)
 
-with open('ui_strings.json', encoding='utf-8') as f:
+with open(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'ui_strings.json'), encoding='utf-8') as f:
     strings = sorted(set(json.load(f)) | {"Notebook", "Models"})
 
 # loose matching: exact, or case-insensitive single-word match
@@ -63,7 +64,7 @@ print('matched:', len(matched), 'of', len(strings))
 for s, k in sorted(matched.items()):
     print(f'  {s!r} -> {k}')
 
-with open('cjk_matches.json', 'w', encoding='utf-8') as f:
+with open(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'cjk_matches.json'), 'w', encoding='utf-8') as f:
     json.dump(matched, f, ensure_ascii=False, indent=1)
 
 # harvest translations
@@ -77,5 +78,5 @@ for locale in ['zh-CN', 'zh-TW', 'ja-JP']:
     out[locale] = table
     print(locale, 'harvested:', len(table))
 
-with open('cjk_tables.json', 'w', encoding='utf-8') as f:
+with open(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'cjk_tables.json'), 'w', encoding='utf-8') as f:
     json.dump(out, f, ensure_ascii=False, indent=1)

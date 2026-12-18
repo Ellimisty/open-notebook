@@ -162,6 +162,23 @@ pub struct PodcastJob<'a> {
     pub briefing: &'a str,
     pub context: &'a str,
     pub speakers: &'a [SpeakerProfile],
+    pub language: Option<&'a str>,
+}
+
+/// Output-language instruction mirroring upstream's episode-profile language
+/// field: empty for the model's default (English), otherwise an explicit
+/// directive appended to the generation prompts.
+fn language_directive(language: Option<&str>) -> String {
+    let Some(language) = language
+        .map(str::trim)
+        .filter(|language| !language.is_empty())
+    else {
+        return String::new();
+    };
+    if language.eq_ignore_ascii_case("en") || language.eq_ignore_ascii_case("english") {
+        return String::new();
+    }
+    format!(" Write the entire output in {language}.")
 }
 
 /// Stage one of upstream's podcast pipeline: produce a segment outline.
@@ -172,6 +189,7 @@ pub fn generate_outline(job: &PodcastJob<'_>, num_segments: usize) -> Result<Vec
         briefing,
         context,
         speakers,
+        language,
     } = *job;
     let num_segments = num_segments.clamp(1, 20);
     let messages = vec![
@@ -182,8 +200,9 @@ pub fn generate_outline(job: &PodcastJob<'_>, num_segments: usize) -> Result<Vec
         (
             "user".to_string(),
             format!(
-                "Briefing:\n{briefing}\n\nPodcast speakers:\n{}\n\nResearch context:\n{context}\n\nCreate an outline of exactly {num_segments} segments covering the briefing, including an introduction at the start and a wrap-up at the end. Return one JSON object with a single root key \"segments\": a list of {num_segments} entries, each with \"name\", \"description\", and \"size\" (exactly one of \"short\", \"medium\", \"long\"). Write every segment in full; never use placeholders.",
+                "Briefing:\n{briefing}\n\nPodcast speakers:\n{}\n\nResearch context:\n{context}\n\nCreate an outline of exactly {num_segments} segments covering the briefing, including an introduction at the start and a wrap-up at the end. Return one JSON object with a single root key \"segments\": a list of {num_segments} entries, each with \"name\", \"description\", and \"size\" (exactly one of \"short\", \"medium\", \"long\"). Write every segment in full; never use placeholders.{}",
                 speaker_block(speakers),
+                language_directive(language),
             ),
         ),
     ];
@@ -207,6 +226,7 @@ pub fn generate_segment_transcript(
         briefing,
         context,
         speakers,
+        language,
     } = *job;
     let speaker_names: Vec<String> = speakers
         .iter()
@@ -248,11 +268,12 @@ pub fn generate_segment_transcript(
         (
             "user".to_string(),
             format!(
-                "Briefing:\n{briefing}\n\nPodcast speakers:\n{}\n\nResearch context:\n{context}\n\nEpisode outline:\n{outline_text}\n\n{history}{final_note}{solo_note}Write the dialogue for ONLY this segment:\n{}: {}\n\nReturn one JSON object with a single root key \"transcript\": a list of entries with \"speaker\" (copied character-for-character from: {}) and \"dialogue\" (the finished words spoken aloud, sent straight to text-to-speech). Write every entry in full; never use placeholders, never use code fences.",
+                "Briefing:\n{briefing}\n\nPodcast speakers:\n{}\n\nResearch context:\n{context}\n\nEpisode outline:\n{outline_text}\n\n{history}{final_note}{solo_note}Write the dialogue for ONLY this segment:\n{}: {}\n\nReturn one JSON object with a single root key \"transcript\": a list of entries with \"speaker\" (copied character-for-character from: {}) and \"dialogue\" (the finished words spoken aloud, sent straight to text-to-speech). Write every entry in full; never use placeholders, never use code fences.{}",
                 speaker_block(speakers),
                 segment.name,
                 segment.description,
                 speaker_names.join(", "),
+                language_directive(language),
             ),
         ),
     ];
@@ -283,6 +304,7 @@ pub fn generate_episode_script(
     context: &str,
     speakers: &[SpeakerProfile],
     num_segments: usize,
+    language: Option<&str>,
 ) -> Result<String> {
     let job = PodcastJob {
         model,
@@ -290,6 +312,7 @@ pub fn generate_episode_script(
         briefing,
         context,
         speakers,
+        language,
     };
     let outline = generate_outline(&job, num_segments)?;
     let mut turns = Vec::new();
@@ -458,6 +481,18 @@ pub fn synthesize_multi_speaker(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn language_directive_skips_default_english() {
+        assert_eq!(language_directive(None), "");
+        assert_eq!(language_directive(Some("")), "");
+        assert_eq!(language_directive(Some("en")), "");
+        assert_eq!(language_directive(Some("English")), "");
+        assert!(language_directive(Some("German")).contains("German"));
+        assert!(language_directive(Some("de-DE")).contains("de-DE"));
+    }
+
     use super::*;
 
     fn names() -> Vec<String> {
