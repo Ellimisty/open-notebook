@@ -572,6 +572,8 @@ pub struct SpeakerProfile {
     pub name: String,
     pub voice: String,
     pub personality: String,
+    #[serde(default)]
+    pub voice_model_id: Option<Id>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -584,6 +586,7 @@ impl SpeakerProfile {
             name,
             voice,
             personality,
+            voice_model_id: None,
             created_at: timestamp,
             updated_at: timestamp,
         }

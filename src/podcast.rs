@@ -401,41 +401,56 @@ pub fn merge_consecutive_turns(turns: Vec<SpeakerTurn>) -> Vec<SpeakerTurn> {
     merged
 }
 
-/// Synthesize every turn with its speaker's voice and concatenate the MP3
-/// bitstreams. MP3 frames are self-contained, so concatenated streams play
-/// back-to-back in standard players without re-encoding.
+/// Fully resolved synthesis configuration for one speaker: upstream allows
+/// each speaker profile to override the TTS model, so resolution happens in
+/// the app layer where the workspace registry is available.
+#[derive(Debug, Clone)]
+pub struct SpeakerVoiceConfig {
+    pub name: String,
+    pub voice: String,
+    pub model: ModelConfig,
+    pub credential: Option<Credential>,
+}
+
+/// Synthesize every turn with its speaker's voice and voice model, then
+/// concatenate the MP3 bitstreams. MP3 frames are self-contained, so
+/// concatenated streams play back-to-back in standard players without
+/// re-encoding. The first config is the fallback for unmatched speakers.
 pub fn synthesize_multi_speaker(
-    model: &ModelConfig,
-    credential: Option<&Credential>,
     turns: &[SpeakerTurn],
-    speakers: &[SpeakerProfile],
-    default_voice: &str,
+    configs: &[SpeakerVoiceConfig],
 ) -> Result<Vec<u8>> {
     if turns.is_empty() {
         return Err(anyhow!(
             "the podcast script did not contain any speaker turns"
         ));
     }
-    let voice_for = |speaker_name: &str| -> String {
-        speakers
+    let Some(fallback) = configs.first() else {
+        return Err(anyhow!("no speaker voice configuration was resolved"));
+    };
+    let config_for = |speaker_name: &str| -> &SpeakerVoiceConfig {
+        configs
             .iter()
-            .find(|speaker| speaker.name.eq_ignore_ascii_case(speaker_name))
-            .map(|speaker| speaker.voice.clone())
-            .filter(|voice| !voice.trim().is_empty())
-            .unwrap_or_else(|| default_voice.to_string())
+            .find(|config| config.name.eq_ignore_ascii_case(speaker_name))
+            .unwrap_or(fallback)
     };
     let mut audio = Vec::new();
     for (index, turn) in turns.iter().enumerate() {
-        let voice = voice_for(&turn.speaker);
-        let segment =
-            ai::text_to_speech(model, credential, &turn.text, &voice).with_context(|| {
-                format!(
-                    "failed to synthesize turn {} of {} for speaker '{}'",
-                    index + 1,
-                    turns.len(),
-                    turn.speaker
-                )
-            })?;
+        let config = config_for(&turn.speaker);
+        let segment = ai::text_to_speech(
+            &config.model,
+            config.credential.as_ref(),
+            &turn.text,
+            &config.voice,
+        )
+        .with_context(|| {
+            format!(
+                "failed to synthesize turn {} of {} for speaker '{}'",
+                index + 1,
+                turns.len(),
+                turn.speaker
+            )
+        })?;
         audio.extend_from_slice(&segment);
     }
     Ok(audio)

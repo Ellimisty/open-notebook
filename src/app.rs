@@ -160,6 +160,7 @@ pub struct OpenNotebookApp {
     episode_profile_num_segments: usize,
     episode_title: String,
     rebuild_mode: RebuildMode,
+    rename_notebook_name: String,
     pending_jobs: VecDeque<String>,
     event_tx: Sender<BackgroundEvent>,
     event_rx: Receiver<BackgroundEvent>,
@@ -216,6 +217,7 @@ impl OpenNotebookApp {
             episode_profile_num_segments: 5,
             episode_title: String::new(),
             rebuild_mode: RebuildMode::Missing,
+            rename_notebook_name: String::new(),
             pending_jobs: VecDeque::new(),
             event_tx,
             event_rx,
@@ -294,7 +296,8 @@ impl OpenNotebookApp {
                         let source_id = source.id.clone();
                         self.store.data.sources.insert(source.id.clone(), source);
                         self.save("URL imported");
-                        self.auto_embed_item(ctx, AutoEmbedItem::Source(source_id));
+                        self.auto_embed_item(ctx, AutoEmbedItem::Source(source_id.clone()));
+                        self.auto_transform_source(ctx, source_id);
                     }
                     Err(error) => self.status = format!("URL import failed: {error}"),
                 },
@@ -322,7 +325,8 @@ impl OpenNotebookApp {
                         let source_id = source.id.clone();
                         self.store.data.sources.insert(source.id.clone(), source);
                         self.save("Audio transcribed and imported");
-                        self.auto_embed_item(ctx, AutoEmbedItem::Source(source_id));
+                        self.auto_embed_item(ctx, AutoEmbedItem::Source(source_id.clone()));
+                        self.auto_transform_source(ctx, source_id);
                     }
                     Err(error) => self.status = format!("Audio transcription failed: {error}"),
                 },
@@ -520,6 +524,161 @@ impl OpenNotebookApp {
         Some((model.clone(), credential))
     }
 
+    /// Delete a source together with the insights and chat sessions that
+    /// reference it, matching upstream's cascading delete.
+    fn delete_source_cascade(&mut self, source_id: &Id) {
+        self.store.data.sources.remove(source_id);
+        let insight_ids = self
+            .store
+            .data
+            .source_insights
+            .values()
+            .filter(|insight| &insight.source_id == source_id)
+            .map(|insight| insight.id.clone())
+            .collect::<Vec<_>>();
+        for id in insight_ids {
+            self.store.data.source_insights.remove(&id);
+        }
+        let chat_ids = self
+            .store
+            .data
+            .chat_sessions
+            .values()
+            .filter(|session| session.source_id.as_ref() == Some(source_id))
+            .map(|session| session.id.clone())
+            .collect::<Vec<_>>();
+        for id in chat_ids {
+            self.store.data.chat_sessions.remove(&id);
+            if self.selected_chat.as_ref() == Some(&id) {
+                self.selected_chat = None;
+            }
+        }
+        if self.selected_source.as_ref() == Some(source_id) {
+            self.selected_source = None;
+        }
+    }
+
+    /// Delete a notebook with its notes, chats, and episodes. Sources are
+    /// unlinked rather than deleted because they can belong to several
+    /// notebooks; orphaned sources remain manageable from search.
+    fn delete_notebook_cascade(&mut self, notebook_id: &Id) {
+        self.store.data.notebooks.remove(notebook_id);
+        let note_ids = self
+            .store
+            .data
+            .notes
+            .values()
+            .filter(|note| note.notebook_id.as_ref() == Some(notebook_id))
+            .map(|note| note.id.clone())
+            .collect::<Vec<_>>();
+        for id in note_ids {
+            self.store.data.notes.remove(&id);
+            if self.selected_note.as_ref() == Some(&id) {
+                self.selected_note = None;
+            }
+        }
+        let chat_ids = self
+            .store
+            .data
+            .chat_sessions
+            .values()
+            .filter(|session| session.notebook_id.as_ref() == Some(notebook_id))
+            .map(|session| session.id.clone())
+            .collect::<Vec<_>>();
+        for id in chat_ids {
+            self.store.data.chat_sessions.remove(&id);
+            if self.selected_chat.as_ref() == Some(&id) {
+                self.selected_chat = None;
+            }
+        }
+        let episode_ids = self
+            .store
+            .data
+            .podcast_episodes
+            .values()
+            .filter(|episode| &episode.notebook_id == notebook_id)
+            .map(|episode| episode.id.clone())
+            .collect::<Vec<_>>();
+        for id in episode_ids {
+            self.store.data.podcast_episodes.remove(&id);
+        }
+        for source in self.store.data.sources.values_mut() {
+            if source.notebook_ids.iter().any(|id| id == notebook_id) {
+                source.notebook_ids.retain(|id| id != notebook_id);
+                source.updated_at = now();
+            }
+        }
+        if self.selected_notebook.as_ref() == Some(notebook_id) {
+            self.selected_notebook = self.store.data.notebooks.keys().next().cloned();
+        }
+    }
+
+    /// Remove a model and clear every default or per-chat reference to it.
+    fn delete_model_cascade(&mut self, model_id: &Id) {
+        self.store.data.models.remove(model_id);
+        let settings = &mut self.store.data.settings;
+        for default in [
+            &mut settings.default_chat_model,
+            &mut settings.default_transformation_model,
+            &mut settings.default_embedding_model,
+            &mut settings.default_podcast_model,
+            &mut settings.default_text_to_speech_model,
+            &mut settings.default_speech_to_text_model,
+        ] {
+            if default.as_ref() == Some(model_id) {
+                *default = None;
+            }
+        }
+        for session in self.store.data.chat_sessions.values_mut() {
+            if session.model_id.as_ref() == Some(model_id) {
+                session.model_id = None;
+                session.updated_at = now();
+            }
+        }
+        for transformation in self.store.data.transformations.values_mut() {
+            if transformation.model_id.as_ref() == Some(model_id) {
+                transformation.model_id = None;
+                transformation.updated_at = now();
+            }
+        }
+        for speaker in self.store.data.speaker_profiles.values_mut() {
+            if speaker.voice_model_id.as_ref() == Some(model_id) {
+                speaker.voice_model_id = None;
+                speaker.updated_at = now();
+            }
+        }
+    }
+
+    fn delete_speaker_cascade(&mut self, speaker_id: &Id) {
+        self.store.data.speaker_profiles.remove(speaker_id);
+        for profile in self.store.data.episode_profiles.values_mut() {
+            if profile
+                .speaker_profile_ids
+                .iter()
+                .any(|id| id == speaker_id)
+            {
+                profile.speaker_profile_ids.retain(|id| id != speaker_id);
+                profile.updated_at = now();
+            }
+        }
+    }
+
+    /// Run every transformation flagged `apply_default` against a freshly
+    /// ingested source, mirroring upstream's process_source command.
+    fn auto_transform_source(&mut self, ctx: &Context, source_id: Id) {
+        let transformation_ids = self
+            .store
+            .data
+            .transformations
+            .values()
+            .filter(|transformation| transformation.apply_default)
+            .map(|transformation| transformation.id.clone())
+            .collect::<Vec<_>>();
+        for transformation_id in transformation_ids {
+            self.start_transformation(ctx, transformation_id, source_id.clone());
+        }
+    }
+
     fn render_top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.heading("Open Notebook Rust");
@@ -613,6 +772,10 @@ impl OpenNotebookApp {
                         }
                         self.save("Notebook updated");
                     }
+                    if ui.small_button("delete").clicked() {
+                        self.delete_notebook_cascade(&id);
+                        self.save("Notebook deleted");
+                    }
                 });
             }
         });
@@ -629,7 +792,22 @@ impl OpenNotebookApp {
             return;
         };
 
-        ui.heading(&notebook.name);
+        ui.horizontal(|ui| {
+            ui.heading(&notebook.name);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.rename_notebook_name)
+                    .hint_text("rename")
+                    .desired_width(160.0),
+            );
+            if ui.button("Rename").clicked() && !self.rename_notebook_name.trim().is_empty() {
+                if let Some(stored) = self.store.data.notebooks.get_mut(&notebook_id) {
+                    stored.name = self.rename_notebook_name.trim().to_string();
+                    stored.updated_at = now();
+                }
+                self.rename_notebook_name.clear();
+                self.save("Notebook renamed");
+            }
+        });
         if !notebook.description.is_empty() {
             ui.label(&notebook.description);
         }
@@ -685,7 +863,8 @@ impl OpenNotebookApp {
                         self.source_title.clear();
                         self.source_text.clear();
                         self.save("Source added");
-                        self.auto_embed_item(ui.ctx(), AutoEmbedItem::Source(source_id));
+                        self.auto_embed_item(ui.ctx(), AutoEmbedItem::Source(source_id.clone()));
+                        self.auto_transform_source(ui.ctx(), source_id);
                     }
                     if ui.button("Choose file").clicked()
                         && let Some(path) = rfd::FileDialog::new()
@@ -742,8 +921,9 @@ impl OpenNotebookApp {
                                     self.save("File imported");
                                     self.auto_embed_item(
                                         ui.ctx(),
-                                        AutoEmbedItem::Source(source_id),
+                                        AutoEmbedItem::Source(source_id.clone()),
                                     );
+                                    self.auto_transform_source(ui.ctx(), source_id);
                                 }
                                 Err(error) => {
                                     self.status = format!("File import failed: {error:#}")
@@ -803,6 +983,10 @@ impl OpenNotebookApp {
                                 stored.updated_at = now();
                             }
                             self.save("Source unlinked");
+                        }
+                        if ui.button("Delete source").clicked() {
+                            self.delete_source_cascade(&source.id);
+                            self.save("Source deleted");
                         }
                         ui.label(format!("{} chunks", source.chunks.len()));
                     });
@@ -909,11 +1093,20 @@ impl OpenNotebookApp {
                 .show(ui, |ui| {
                     ui.label(&note.content);
                     self.render_citation_buttons(ui, &note.content);
-                    if ui.button("Edit").clicked() {
-                        self.selected_note = Some(note.id.clone());
-                        self.note_title = note.title.clone();
-                        self.note_content = note.content.clone();
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Edit").clicked() {
+                            self.selected_note = Some(note.id.clone());
+                            self.note_title = note.title.clone();
+                            self.note_content = note.content.clone();
+                        }
+                        if ui.button("Delete").clicked() {
+                            self.store.data.notes.remove(&note.id);
+                            if self.selected_note.as_ref() == Some(&note.id) {
+                                self.selected_note = None;
+                            }
+                            self.save("Note deleted");
+                        }
+                    });
                 });
         }
     }
@@ -1158,6 +1351,14 @@ impl OpenNotebookApp {
                     }
                 });
 
+            if let Some(chat_id) = self.selected_chat.clone()
+                && ui.small_button("Delete chat").clicked()
+            {
+                self.store.data.chat_sessions.remove(&chat_id);
+                self.selected_chat = None;
+                self.save("Chat session deleted");
+                return;
+            }
             if let Some(chat_id) = self.selected_chat.clone() {
                 let current_model_id = self
                     .store
@@ -1366,6 +1567,28 @@ impl OpenNotebookApp {
                     ui.label(&transformation.description);
                     ui.label(RichText::new("Prompt").strong());
                     ui.label(&transformation.prompt);
+                    ui.horizontal(|ui| {
+                        let mut apply_default = transformation.apply_default;
+                        if ui
+                            .checkbox(&mut apply_default, "apply to new sources")
+                            .changed()
+                        {
+                            if let Some(stored) =
+                                self.store.data.transformations.get_mut(&transformation.id)
+                            {
+                                stored.apply_default = apply_default;
+                                stored.updated_at = now();
+                            }
+                            let _ = self.store.save();
+                        }
+                        if ui.button("Delete").clicked() {
+                            self.store.data.transformations.remove(&transformation.id);
+                            if self.selected_transformation.as_ref() == Some(&transformation.id) {
+                                self.selected_transformation = None;
+                            }
+                            self.save("Transformation deleted");
+                        }
+                    });
                 });
         }
         ui.separator();
@@ -1645,6 +1868,10 @@ impl OpenNotebookApp {
                     if ui.button("Test").clicked() {
                         self.start_model_test(ui.ctx(), model.id.clone());
                     }
+                    if ui.button("Delete").clicked() {
+                        self.delete_model_cascade(&model.id);
+                        self.save("Model deleted");
+                    }
                     match model.model_type {
                         ModelType::Chat => {
                             if ui.button("Make chat default").clicked() {
@@ -1728,7 +1955,7 @@ impl OpenNotebookApp {
 
     fn render_podcasts_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Podcasts");
-        ui.label("The Rust port currently generates podcast scripts locally through the configured chat model. Neural text-to-speech and audio rendering are represented in the data model but not implemented yet.");
+        ui.label("Episodes are generated in two stages (outline, then per-segment transcript) through the configured chat model and synthesized to MP3 with each speaker's voice and voice model.");
         ui.separator();
         ui.heading("Speaker profiles");
         let speakers = self
@@ -1745,6 +1972,51 @@ impl OpenNotebookApp {
                     "voice: {} · {}",
                     speaker.voice, speaker.personality
                 ));
+                let voice_model_label = speaker
+                    .voice_model_id
+                    .as_ref()
+                    .and_then(|id| self.store.data.models.get(id))
+                    .map(|model| model.name.clone())
+                    .unwrap_or_else(|| "default TTS".to_string());
+                let mut voice_model_selection = None;
+                egui::ComboBox::from_id_salt(format!("voice-model-{}", speaker.id))
+                    .selected_text(voice_model_label)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(speaker.voice_model_id.is_none(), "default TTS")
+                            .clicked()
+                        {
+                            voice_model_selection = Some(None);
+                        }
+                        for model in self
+                            .store
+                            .data
+                            .models
+                            .values()
+                            .filter(|model| model.model_type == ModelType::TextToSpeech)
+                        {
+                            if ui
+                                .selectable_label(
+                                    speaker.voice_model_id.as_ref() == Some(&model.id),
+                                    &model.name,
+                                )
+                                .clicked()
+                            {
+                                voice_model_selection = Some(Some(model.id.clone()));
+                            }
+                        }
+                    });
+                if let Some(selection) = voice_model_selection {
+                    if let Some(stored) = self.store.data.speaker_profiles.get_mut(&speaker.id) {
+                        stored.voice_model_id = selection;
+                        stored.updated_at = now();
+                    }
+                    let _ = self.store.save();
+                }
+                if ui.button("Delete").clicked() {
+                    self.delete_speaker_cascade(&speaker.id);
+                    self.save("Speaker profile deleted");
+                }
             });
         }
         ui.horizontal(|ui| {
@@ -1795,6 +2067,19 @@ impl OpenNotebookApp {
                     ui.label(&profile.description);
                     ui.label(format!("{} segments", profile.num_segments));
                     ui.label(&profile.prompt);
+                    if ui.button("Delete profile").clicked() {
+                        self.store.data.episode_profiles.remove(&profile.id);
+                        for episode in self.store.data.podcast_episodes.values_mut() {
+                            if episode.episode_profile_id.as_ref() == Some(&profile.id) {
+                                episode.episode_profile_id = None;
+                                episode.updated_at = now();
+                            }
+                        }
+                        if self.selected_episode_profile.as_ref() == Some(&profile.id) {
+                            self.selected_episode_profile = None;
+                        }
+                        self.save("Episode profile deleted");
+                    }
                 });
         }
         ui.horizontal(|ui| {
@@ -1899,6 +2184,15 @@ impl OpenNotebookApp {
                     ui.horizontal(|ui| {
                         if ui.button("Generate audio").clicked() {
                             self.start_podcast_audio(ui.ctx(), episode.id.clone());
+                        }
+                        if matches!(episode.status, EpisodeStatus::Failed(_))
+                            && ui.button("Retry generation").clicked()
+                        {
+                            self.retry_episode(ui.ctx(), episode.id.clone());
+                        }
+                        if ui.button("Delete episode").clicked() {
+                            self.store.data.podcast_episodes.remove(&episode.id);
+                            self.save("Episode deleted");
                         }
                         if let Some(path) = &episode.audio_path {
                             ui.weak(format!("audio: {path}"));
@@ -2067,7 +2361,7 @@ impl OpenNotebookApp {
         ui.label("Export/import copies content and settings, but not API keys: those remain in each machine's operating-system keyring.");
         ui.separator();
         ui.heading("Migration status");
-        ui.label("Implemented now: notebooks, sources, notes, insights, transformations, streaming chat with citations, model/credential configuration, notebook-scoped lexical and vector search, PDF/DOCX/EPUB/text/URL/YouTube/audio ingestion, Azure OpenAI deployments, Vertex AI service-account OAuth, speaker/episode profiles, two-stage podcast generation with multi-speaker audio, per-chat model overrides, insight-to-note actions, automatic background embedding with rebuild modes, retry classification for provider errors, legacy SurrealDB dump import, and SQLite chat checkpoint import.");
+        ui.label("Implemented now: notebooks, sources, notes, insights, transformations, streaming chat with citations, model/credential configuration, notebook-scoped lexical and vector search, PDF/DOCX/EPUB/text/URL/YouTube/audio ingestion, Azure OpenAI deployments, Vertex AI service-account OAuth, speaker/episode profiles, two-stage podcast generation with multi-speaker audio, per-chat model overrides, insight-to-note actions, automatic background embedding with rebuild modes, retry classification for provider errors, cascading delete/rename operations, automatic transformations on ingestion, per-speaker voice models, failed-episode retry, legacy SurrealDB dump import, and SQLite chat checkpoint import.");
         ui.label("Not yet implemented: specialized provider-specific features, exact upstream background job queue semantics, content extraction engines (Docling), i18n, and the original Next.js UI information architecture.");
     }
 
@@ -2258,7 +2552,20 @@ impl OpenNotebookApp {
         let Some(source) = self.store.data.sources.get(&source_id).cloned() else {
             return;
         };
-        let Some((model, credential)) = self.selected_model(ModelType::Transformation) else {
+        let model_pair = transformation
+            .model_id
+            .as_ref()
+            .and_then(|model_id| {
+                let override_model = self.store.data.models.get(model_id)?.clone();
+                let override_credential = override_model
+                    .credential_id
+                    .as_ref()
+                    .and_then(|id| self.store.data.credentials.get(id))
+                    .cloned();
+                Some((override_model, override_credential))
+            })
+            .or_else(|| self.selected_model(ModelType::Transformation));
+        let Some((model, credential)) = model_pair else {
             self.status = "Configure a transformation or chat model first".to_string();
             return;
         };
@@ -2537,10 +2844,10 @@ impl OpenNotebookApp {
     }
 
     fn start_podcast_script(&mut self, ctx: &Context, notebook_id: Id) {
-        let Some((model, credential)) = self.selected_model(ModelType::Chat) else {
+        if self.selected_model(ModelType::Chat).is_none() {
             self.status = "Configure a default chat model first".to_string();
             return;
-        };
+        }
         let title = if self.episode_title.trim().is_empty() {
             format!("Episode {}", self.store.data.podcast_episodes.len() + 1)
         } else {
@@ -2550,10 +2857,35 @@ impl OpenNotebookApp {
             .selected_episode_profile
             .clone()
             .or_else(|| self.store.data.episode_profiles.keys().next().cloned());
+        let mut episode = PodcastEpisode::new(notebook_id.clone(), profile_id.clone(), title);
+        episode.status = EpisodeStatus::Draft;
+        let episode_id = episode.id.clone();
+        self.store
+            .data
+            .podcast_episodes
+            .insert(episode_id.clone(), episode);
+        self.episode_title.clear();
+        self.save("Podcast episode queued");
+        self.spawn_script_job(ctx, episode_id, notebook_id, profile_id);
+    }
+
+    /// Spawn the two-stage generation pipeline for an existing episode,
+    /// resolving speakers, briefing, and segment count from its profile.
+    fn spawn_script_job(
+        &mut self,
+        ctx: &Context,
+        episode_id: Id,
+        notebook_id: Id,
+        profile_id: Option<Id>,
+    ) {
+        let Some((model, credential)) = self.selected_model(ModelType::Chat) else {
+            self.status = "Configure a default chat model first".to_string();
+            return;
+        };
         let profile = profile_id
             .as_ref()
             .and_then(|id| self.store.data.episode_profiles.get(id));
-        let profile_prompt = profile
+        let briefing = profile
             .map(|profile| profile.prompt.clone())
             .unwrap_or_else(|| "Create a concise two-speaker podcast script.".to_string());
         let speakers: Vec<SpeakerProfile> = profile
@@ -2587,22 +2919,12 @@ impl OpenNotebookApp {
             speakers
         };
         let num_segments = profile.map(|profile| profile.num_segments).unwrap_or(5);
-        let mut episode = PodcastEpisode::new(notebook_id.clone(), profile_id, title);
-        episode.status = EpisodeStatus::Draft;
-        let episode_id = episode.id.clone();
-        self.store
-            .data
-            .podcast_episodes
-            .insert(episode_id.clone(), episode);
-        self.episode_title.clear();
         let context = build_notebook_context(
             &self.store.data,
             &notebook_id,
             self.store.data.settings.context_token_budget,
         );
         let context = truncate_chars(&context, self.store.data.settings.context_token_budget);
-        let briefing = profile_prompt;
-        self.save("Podcast episode queued");
         self.spawn_with_context(ctx, "generating podcast script", move |tx| {
             let result = crate::podcast::generate_episode_script(
                 &model,
@@ -2615,6 +2937,26 @@ impl OpenNotebookApp {
             .map_err(|error| format!("{error:#}"));
             let _ = tx.send(BackgroundEvent::PodcastScript { episode_id, result });
         });
+    }
+
+    /// Regenerate the script of a failed episode in place, mirroring
+    /// upstream's explicit retry endpoint (rather than silent job retries,
+    /// which upstream disables for podcasts to avoid duplicate episodes).
+    fn retry_episode(&mut self, ctx: &Context, episode_id: Id) {
+        let Some(episode) = self.store.data.podcast_episodes.get(&episode_id).cloned() else {
+            return;
+        };
+        if let Some(stored) = self.store.data.podcast_episodes.get_mut(&episode_id) {
+            stored.status = EpisodeStatus::Draft;
+            stored.updated_at = now();
+        }
+        let _ = self.store.save();
+        self.spawn_script_job(
+            ctx,
+            episode_id,
+            episode.notebook_id,
+            episode.episode_profile_id,
+        );
     }
 
     fn start_podcast_audio(&mut self, ctx: &Context, episode_id: Id) {
@@ -2651,10 +2993,43 @@ impl OpenNotebookApp {
             .iter()
             .map(|speaker| speaker.name.clone())
             .collect();
-        let default_voice = speakers
-            .first()
-            .map(|speaker| speaker.voice.clone())
-            .unwrap_or_else(|| "alloy".to_string());
+        // Resolve each speaker's voice model: the speaker profile override
+        // wins, then the workspace default text-to-speech model, matching
+        // upstream's pick_voice_model.
+        let mut configs = Vec::new();
+        for speaker in &speakers {
+            let resolved = speaker
+                .voice_model_id
+                .as_ref()
+                .and_then(|model_id| {
+                    let voice_model = self.store.data.models.get(model_id)?.clone();
+                    let voice_credential = voice_model
+                        .credential_id
+                        .as_ref()
+                        .and_then(|id| self.store.data.credentials.get(id))
+                        .cloned();
+                    Some((voice_model, voice_credential))
+                })
+                .unwrap_or_else(|| (model.clone(), credential.clone()));
+            configs.push(crate::podcast::SpeakerVoiceConfig {
+                name: speaker.name.clone(),
+                voice: if speaker.voice.trim().is_empty() {
+                    "alloy".to_string()
+                } else {
+                    speaker.voice.clone()
+                },
+                model: resolved.0,
+                credential: resolved.1,
+            });
+        }
+        if configs.is_empty() {
+            configs.push(crate::podcast::SpeakerVoiceConfig {
+                name: "Host".to_string(),
+                voice: "alloy".to_string(),
+                model: model.clone(),
+                credential: credential.clone(),
+            });
+        }
         let turns = crate::podcast::merge_consecutive_turns(crate::podcast::parse_speaker_turns(
             &episode.script,
             &speaker_names,
@@ -2669,18 +3044,12 @@ impl OpenNotebookApp {
         };
         let output_string = output_path.display().to_string();
         self.spawn_with_context(ctx, "synthesizing podcast audio", move |tx| {
-            let result = crate::podcast::synthesize_multi_speaker(
-                &model,
-                credential.as_ref(),
-                &turns,
-                &speakers,
-                &default_voice,
-            )
-            .map_err(|error| format!("{error:#}"))
-            .and_then(|audio| {
-                std::fs::write(&output_path, audio)
-                    .map_err(|error| format!("failed to write audio: {error}"))
-            });
+            let result = crate::podcast::synthesize_multi_speaker(&turns, &configs)
+                .map_err(|error| format!("{error:#}"))
+                .and_then(|audio| {
+                    std::fs::write(&output_path, audio)
+                        .map_err(|error| format!("failed to write audio: {error}"))
+                });
             let _ = tx.send(BackgroundEvent::PodcastAudio {
                 episode_id,
                 path: output_string,
